@@ -5,18 +5,21 @@ package protocol
 
 import "encoding/json"
 
+// Version is the AX protocol version advertised in the AX-Version header.
+const Version = "0.2"
+
 // ─── Agent Card ──────────────────────────────────────────────────────────────
 
 // AgentCard is served at GET /.well-known/a2a/agent-card.json.
 // Compatible with the A2A AgentCard schema.
 type AgentCard struct {
-	Name           string             `json:"name"`
-	Description    string             `json:"description,omitempty"`
-	URL            string             `json:"url"`
-	Version        string             `json:"version"`
-	Skills         []Skill            `json:"skills,omitempty"`
-	Capabilities   AgentCapabilities  `json:"capabilities"`
-	Authentication *AuthSchemes       `json:"authentication,omitempty"`
+	Name           string            `json:"name"`
+	Description    string            `json:"description,omitempty"`
+	URL            string            `json:"url"`
+	Version        string            `json:"version"`
+	Skills         []Skill           `json:"skills,omitempty"`
+	Capabilities   AgentCapabilities `json:"capabilities"`
+	Authentication *AuthSchemes      `json:"authentication,omitempty"`
 	// AX extensions — ignored by A2A clients
 	AXPricing *Pricing `json:"x-ax-pricing,omitempty"`
 	AXPubKey  string   `json:"x-ax-pubkey,omitempty"`

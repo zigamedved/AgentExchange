@@ -15,7 +15,6 @@ import (
 	"time"
 
 	"github.com/google/uuid"
-	"github.com/zigamedved/agent-exchange/pkg/identity"
 	"github.com/zigamedved/agent-exchange/pkg/protocol"
 	"github.com/zigamedved/agent-exchange/pkg/registry"
 )
@@ -26,14 +25,27 @@ type CallHook func(rec *CallRecord)
 
 // Config holds platform configuration. Use Option functions to set fields.
 type Config struct {
-	Store            registry.Store
-	Auth             Auth
-	Invites          InviteStore
-	Registration     RegistrationMode
-	DefaultCredits   float64
-	OnCall           CallHook
-	Logger           *slog.Logger
-	VerifySignatures bool // if true, reject messages with invalid signatures
+	Store          registry.Store
+	Auth           Auth
+	Invites        InviteStore
+	Registration   RegistrationMode
+	DefaultCredits float64
+	OnCall         CallHook
+	Logger         *slog.Logger
+	// VerifySignatures enables require-signatures mode when true.
+	// The field used to be stored and ignored. WithSignatureVerification
+	// sets it together with RequireSignatures.
+	VerifySignatures bool
+	// RequireSignatures rejects unsigned messages, unknown senders, and
+	// senders with no public key, and refuses signatures that are not bound
+	// to the routed agent. Off by default.
+	RequireSignatures bool
+	// SignatureFreshness is how far x-ax-ts may sit from now. Zero selects
+	// DefaultSignatureFreshness.
+	SignatureFreshness time.Duration
+	// NonceCache remembers recent (from, nonce) pairs. Nil selects an
+	// in-memory cache that expires entries with SignatureFreshness.
+	NonceCache NonceCache
 }
 
 // Option configures a Platform.
@@ -69,9 +81,36 @@ func WithLogger(l *slog.Logger) Option {
 	return func(c *Config) { c.Logger = l }
 }
 
-// WithSignatureVerification enables rejecting messages with invalid signatures.
+// WithRequireSignatures rejects routed calls that are unsigned, whose sender
+// is not in the registry, or whose sender has no public key. Signatures must
+// be bound to the target agent; a legacy signature over an empty "to" is
+// rejected. The default is off, because both rules change the protocol for
+// existing clients.
+func WithRequireSignatures(enabled bool) Option {
+	return func(c *Config) {
+		c.RequireSignatures = enabled
+		c.VerifySignatures = enabled
+	}
+}
+
+// WithSignatureVerification is the historical name for WithRequireSignatures.
+// The option used to be stored on Config and never read, so turning it on
+// had no effect. It now enables require-signatures mode.
 func WithSignatureVerification(enabled bool) Option {
-	return func(c *Config) { c.VerifySignatures = enabled }
+	return WithRequireSignatures(enabled)
+}
+
+// WithSignatureFreshness sets how far x-ax-ts may drift from the platform
+// clock before a signature is rejected. The nonce cache keeps pairs for the
+// same duration.
+func WithSignatureFreshness(d time.Duration) Option {
+	return func(c *Config) { c.SignatureFreshness = d }
+}
+
+// WithNonceCache sets the replay cache for (from, nonce) pairs.
+// The default is an in-memory cache.
+func WithNonceCache(cache NonceCache) Option {
+	return func(c *Config) { c.NonceCache = cache }
 }
 
 // WithInviteStore sets the invite store for invite-gated registration.
@@ -88,6 +127,7 @@ type Platform struct {
 	dashboard  *Dashboard
 	httpClient *http.Client
 	logger     *slog.Logger
+	now        func() time.Time
 }
 
 // New creates a new Platform with the given options.
@@ -107,6 +147,12 @@ func New(opts ...Option) *Platform {
 	if cfg.Auth == nil {
 		cfg.Auth = NewMemoryAuth(cfg.DefaultCredits)
 	}
+	if cfg.SignatureFreshness <= 0 {
+		cfg.SignatureFreshness = DefaultSignatureFreshness
+	}
+	if cfg.NonceCache == nil {
+		cfg.NonceCache = NewMemoryNonceCache()
+	}
 
 	p := &Platform{
 		config:   cfg,
@@ -114,6 +160,7 @@ func New(opts ...Option) *Platform {
 		auth:     cfg.Auth,
 		meter:    NewMeter(),
 		logger:   cfg.Logger,
+		now:      time.Now,
 		httpClient: &http.Client{
 			Timeout: 30 * time.Second,
 		},
@@ -369,8 +416,8 @@ func (p *Platform) handleRoute(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Verify message signature if present
-	if err := p.verifyMessageSignature(body); err != nil {
+	// Verify the message signature before metering so a rejected replay is not billed.
+	if err := p.verifyMessageSignature(body, AgentURI(entry.Organization, entry.Name)); err != nil {
 		writeJSON(w, http.StatusForbidden, map[string]string{"error": err.Error()})
 		return
 	}
@@ -441,7 +488,7 @@ func (p *Platform) handleRoute(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	proxyReq.Header.Set("Content-Type", "application/json")
-	proxyReq.Header.Set("AX-Version", "0.1")
+	proxyReq.Header.Set("AX-Version", protocol.Version)
 	proxyReq.Header.Set("AX-Caller-Org", org.ID)
 
 	resp, err := p.httpClient.Do(proxyReq)
@@ -525,8 +572,8 @@ func (p *Platform) handleRouteStream(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Verify message signature if present
-	if err := p.verifyMessageSignature(body); err != nil {
+	// Verify the message signature before metering so a rejected replay is not billed.
+	if err := p.verifyMessageSignature(body, AgentURI(entry.Organization, entry.Name)); err != nil {
 		writeJSON(w, http.StatusForbidden, map[string]string{"error": err.Error()})
 		return
 	}
@@ -581,7 +628,7 @@ func (p *Platform) handleRouteStream(w http.ResponseWriter, r *http.Request) {
 	}
 	proxyReq.Header.Set("Content-Type", "application/json")
 	proxyReq.Header.Set("Accept", "text/event-stream")
-	proxyReq.Header.Set("AX-Version", "0.1")
+	proxyReq.Header.Set("AX-Version", protocol.Version)
 	proxyReq.Header.Set("AX-Caller-Org", org.ID)
 
 	resp, err := p.httpClient.Do(proxyReq)
@@ -645,7 +692,7 @@ func (p *Platform) handleGetTask(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	proxyReq.Header.Set("Content-Type", "application/json")
-	proxyReq.Header.Set("AX-Version", "0.1")
+	proxyReq.Header.Set("AX-Version", protocol.Version)
 
 	resp, err := p.httpClient.Do(proxyReq)
 	if err != nil {
@@ -707,7 +754,7 @@ func (p *Platform) handleCancelTask(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	proxyReq.Header.Set("Content-Type", "application/json")
-	proxyReq.Header.Set("AX-Version", "0.1")
+	proxyReq.Header.Set("AX-Version", protocol.Version)
 
 	resp, err := p.httpClient.Do(proxyReq)
 	if err != nil {
@@ -929,82 +976,6 @@ func callPrice(pricing *protocol.Pricing) float64 {
 		return 0
 	}
 	return pricing.PerCallUSD
-}
-
-// verifyMessageSignature checks the x-ax-sig metadata on a routed message body.
-// If the message has no signature metadata, verification is skipped (signatures are optional).
-// If a signature is present but invalid, an error is returned.
-func (p *Platform) verifyMessageSignature(body []byte) error {
-	// Parse the JSON-RPC request to extract params.message.metadata
-	var rpc struct {
-		Method string `json:"method"`
-		Params struct {
-			Message struct {
-				Metadata map[string]any `json:"metadata"`
-			} `json:"message"`
-		} `json:"params"`
-	}
-	if err := json.Unmarshal(body, &rpc); err != nil {
-		return nil // not a valid RPC, let the downstream handle it
-	}
-
-	meta := rpc.Params.Message.Metadata
-	if meta == nil {
-		return nil // no metadata, signing is optional
-	}
-
-	sigB64, _ := meta["x-ax-sig"].(string)
-	if sigB64 == "" {
-		return nil // no signature present, that's fine
-	}
-
-	// Extract signing fields from metadata
-	fromURI, _ := meta["x-ax-from"].(string)
-	nonce, _ := meta["x-ax-nonce"].(string)
-	tsFloat, _ := meta["x-ax-ts"].(float64)
-	ts := int64(tsFloat)
-
-	if fromURI == "" || nonce == "" || ts == 0 {
-		return fmt.Errorf("incomplete signing metadata: need x-ax-from, x-ax-nonce, x-ax-ts")
-	}
-
-	// Parse the agent URI to look up the sender's public key
-	// Format: agent://org/name
-	parts := strings.SplitN(strings.TrimPrefix(fromURI, "agent://"), "/", 2)
-	if len(parts) != 2 {
-		return fmt.Errorf("invalid agent URI: %s", fromURI)
-	}
-	senderOrg, senderName := parts[0], parts[1]
-
-	entry, found := p.registry.GetByName(senderOrg, senderName)
-	if !found {
-		// Sender not in registry — can't verify, but don't block
-		p.logger.Warn("signature present but sender not in registry", "from", fromURI)
-		return nil
-	}
-
-	pubKey := entry.AgentCard.AXPubKey
-	if pubKey == "" {
-		// Agent has no public key — can't verify
-		p.logger.Warn("signature present but agent has no public key", "from", fromURI)
-		return nil
-	}
-
-	// Re-serialize params for payload hash
-	var fullRPC struct {
-		Params json.RawMessage `json:"params"`
-	}
-	_ = json.Unmarshal(body, &fullRPC)
-
-	// Determine the "to" from the method context (not available here, use empty)
-	// The spec says "to" is the target agent URI — we use "" for platform-routed calls
-	err := identity.VerifyMessage(pubKey, fromURI, "", rpc.Method, nonce, ts, fullRPC.Params, sigB64)
-	if err != nil {
-		return fmt.Errorf("signature verification failed for %s: %w", fromURI, err)
-	}
-
-	p.logger.Info("signature verified", "from", fromURI)
-	return nil
 }
 
 // PlatformClient lets agents interact with the platform (register, discover).

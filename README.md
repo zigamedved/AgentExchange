@@ -167,7 +167,7 @@ Agent A ──→ AX Platform ──→ Agent B
             ├── Routing (proxy calls between orgs)
             ├── Metering (per-call, per-org spend)
             ├── Credits (deduct on cross-org calls)
-            ├── Signatures (Ed25519 verification)
+            ├── Signatures (Ed25519, freshness, one-time nonce, target binding)
             ├── Quotes (price negotiation)
             └── Dashboard (real-time SSE)
 ```
@@ -217,8 +217,30 @@ examples/
 | `WithDefaultCredits(n)` | Credits given to new orgs | `100` |
 | `WithOnCall(hook)` | Callback after each routed call | `nil` |
 | `WithInviteStore(s)` | Invite store for invite-gated mode | `nil` |
-| `WithSignatureVerification(b)` | Enforce Ed25519 signatures | `false` |
+| `WithRequireSignatures(b)` | Reject unsigned calls, unknown senders, and signatures not bound to the target agent | `false` |
+| `WithSignatureVerification(b)` | Same switch as `WithRequireSignatures`. Previously stored and ignored | `false` |
+| `WithSignatureFreshness(d)` | How far `x-ax-ts` may drift from now. Nonces are remembered for the same duration | `5m` |
+| `WithNonceCache(c)` | Replay cache for `(from, nonce)` pairs | in-memory |
 | `WithLogger(l)` | Custom slog logger | `slog.Default()` |
+
+### Message signatures
+
+A signed call carries `x-ax-sig`, `x-ax-from`, `x-ax-nonce`, and `x-ax-ts` on `params.message.metadata`. The signature covers the target agent URI (`agent://{org-id}/{name}`). A signature made for one agent does not verify when the call is routed to another. The platform rejects a timestamp outside the freshness window and, once a signature verifies, a nonce it has already accepted. Both checks happen before it debits credits.
+
+Unsigned calls are still allowed unless require-signatures is on:
+
+```go
+import axhttp "github.com/zigamedved/agent-exchange/pkg/transport/http"
+
+p := platform.New(
+    platform.WithRequireSignatures(true),
+)
+
+client := axhttp.NewClient(routeURL, apiKey).
+    WithSigner(id, "agent://org-a/sender", "agent://org-b/writer")
+```
+
+`WithRequireSignatures` is off by default. Turning it on also refuses the older signature shape that used an empty target. See [SPEC.md](SPEC.md) §4.3.
 
 ### Interfaces
 
