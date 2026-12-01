@@ -461,9 +461,9 @@ func metadataCuts(root []parsedMember) []byteCut {
 	// The metadata object held only signing keys. Drop the member, and drop
 	// message itself when it existed only to carry that object.
 	if len(msg.child) == 1 {
-		return []byteCut{memberSpan(*msg)}
+		return []byteCut{memberCut(root, indexOf(root, msg))}
 	}
-	return []byteCut{memberSpan(*meta)}
+	return []byteCut{memberCut(msg.child, indexOf(msg.child, meta))}
 }
 
 func memberByKey(members []parsedMember, key string) *parsedMember {
@@ -484,16 +484,26 @@ func signingMetaKey(key string) bool {
 	}
 }
 
-// memberSpan covers one object member and the comma that separates it from
-// its neighbor, so the remaining JSON stays valid and otherwise unchanged.
-func memberSpan(m parsedMember) byteCut {
+// memberCut covers one object member and the comma that separates it from
+// its neighbor. A last member also takes whitespace before its comma.
+func memberCut(members []parsedMember, i int) byteCut {
+	m := members[i]
 	if m.commaAfter >= 0 {
 		return byteCut{m.keyStart, m.commaAfter + 1}
 	}
-	if m.commaBefore >= 0 {
-		return byteCut{m.commaBefore, m.valueEnd}
+	if i > 0 {
+		return byteCut{members[i-1].valueEnd, m.valueEnd}
 	}
 	return byteCut{m.keyStart, m.valueEnd}
+}
+
+func indexOf(members []parsedMember, target *parsedMember) int {
+	for i := range members {
+		if &members[i] == target {
+			return i
+		}
+	}
+	return 0
 }
 
 // spansForDropped removes each run of signing keys in one span. A per-key

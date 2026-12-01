@@ -105,6 +105,21 @@ func TestLegacyRawParamsDropsRunOfSigningKeys(t *testing.T) {
 			src:  `{"message":{"metadata":{"a":1,"x-ax-from":"f","x-ax-nonce":"n","b":2}}}`,
 			want: `{"message":{"metadata":{"a":1,"b":2}}}`,
 		},
+		{
+			name: "pretty kept field then several signing keys",
+			src:  "{\n  \"message\": {\n    \"metadata\": {\n      \"purpose\": \"keep\",\n      \"x-ax-from\": \"f\",\n      \"x-ax-sig\": \"s\",\n      \"x-ax-ts\": 1\n    }\n  }\n}",
+			want: "{\n  \"message\": {\n    \"metadata\": {\n      \"purpose\": \"keep\"\n    }\n  }\n}",
+		},
+		{
+			name: "all signing keys removed",
+			src:  `{"message":{"role":"user","metadata":{"x-ax-from":"f","x-ax-sig":"s","x-ax-ts":1}}}`,
+			want: `{"message":{"role":"user"}}`,
+		},
+		{
+			name: "space before the comma of a removed metadata object",
+			src:  `{"message":{"role":"user" ,"metadata":{"x-ax-sig":"s","x-ax-ts":1}}}`,
+			want: `{"message":{"role":"user"}}`,
+		},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -117,6 +132,31 @@ func TestLegacyRawParamsDropsRunOfSigningKeys(t *testing.T) {
 			}
 			if bytes.Contains(got, []byte("x-ax-")) {
 				t.Fatalf("signing key still present: %s", got)
+			}
+		})
+	}
+}
+
+func TestApplyCutsMergesOverlappingRanges(t *testing.T) {
+	src := []byte("abcdef")
+	cases := []struct {
+		name string
+		cuts []byteCut
+		want string
+	}{
+		{name: "overlap", cuts: []byteCut{{1, 4}, {3, 5}}, want: "af"},
+		{name: "adjacent", cuts: []byteCut{{1, 3}, {3, 5}}, want: "af"},
+		{name: "unsorted overlap", cuts: []byteCut{{3, 5}, {1, 4}}, want: "af"},
+		{name: "gap", cuts: []byteCut{{1, 2}, {4, 5}}, want: "acdf"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := applyCuts(src, tc.cuts)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if string(got) != tc.want {
+				t.Fatalf("got %q want %q", got, tc.want)
 			}
 		})
 	}
