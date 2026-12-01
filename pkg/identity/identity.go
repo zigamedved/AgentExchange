@@ -81,6 +81,9 @@ type SigningInput struct {
 // nonce and ts are generated. The payload hash is the SHA-256 of the canonical
 // params with signing metadata removed, so the caller can embed the returned
 // signature in params.message.metadata afterwards.
+//
+// This hash changed in protocol 0.2. Earlier signatures hashed the raw params
+// bytes. Those verify only when the raw bytes are already canonical.
 func (id *Identity) SignMessage(from, to, method string, paramsJSON []byte) (sig, nonce string, ts int64, err error) {
 	nonce = uuid.New().String()
 	ts = time.Now().UnixMilli()

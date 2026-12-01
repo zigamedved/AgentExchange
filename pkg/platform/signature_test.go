@@ -3,7 +3,11 @@ package platform_test
 import (
 	"bytes"
 	"context"
+	"crypto/ed25519"
+	"crypto/sha256"
+	"encoding/base64"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -402,14 +406,14 @@ func TestRoutedSignatureTable(t *testing.T) {
 			wantErr: "no public key",
 		},
 		{
-			name: "legacy empty to accepted by default",
+			name: "empty to with the current hash accepted by default",
 			build: func(t *testing.T, e *sigEnv) (string, []byte) {
 				return e.targetID, signedBody(t, e.sender, e.fromURI, "", method, textParams("hi"))
 			},
 			wantStatus: http.StatusOK, wantCredits: 90, wantHits: 1,
 		},
 		{
-			name: "legacy empty to rejected when signatures are required",
+			name: "empty to rejected when signatures are required",
 			opts: []platform.Option{platform.WithRequireSignatures(true)},
 			build: func(t *testing.T, e *sigEnv) (string, []byte) {
 				return e.targetID, signedBody(t, e.sender, e.fromURI, "", method, textParams("hi"))
@@ -551,9 +555,9 @@ type recordingNonceCache struct {
 	replay bool
 }
 
-func (c *recordingNonceCache) Use(from, nonce string, ttl time.Duration) bool {
+func (c *recordingNonceCache) Use(from, nonce string, ttl time.Duration) (bool, error) {
 	c.ttl = ttl
-	return c.replay
+	return c.replay, nil
 }
 
 func TestNonceCacheOption(t *testing.T) {
@@ -620,5 +624,132 @@ func TestSDKClientSignatureMatchesPlatform(t *testing.T) {
 				t.Fatalf("unsigned call: credits %v hits %d", e.credits(t), e.hits.Load())
 			}
 		})
+	}
+}
+
+// pre02Sign signs the way SignMessage did before protocol 0.2: SHA-256 of the
+// params bytes unchanged, empty or otherwise caller-supplied "to", and the
+// same canonical signing input around that hash.
+func pre02Sign(t *testing.T, id *identity.Identity, from, to, method, nonce string, ts int64, params []byte) string {
+	t.Helper()
+	sum := sha256.Sum256(params)
+	payload := fmt.Sprintf("%x", sum)
+	msg := fmt.Sprintf(`{"from":%s,"method":%s,"nonce":%s,"payload":%s,"to":%s,"ts":%d}`,
+		mustJSONString(t, from), mustJSONString(t, method), mustJSONString(t, nonce),
+		mustJSONString(t, payload), mustJSONString(t, to), ts)
+	seed, err := base64.URLEncoding.DecodeString(id.PrivateKeySeedBase64())
+	if err != nil {
+		t.Fatal(err)
+	}
+	priv := ed25519.NewKeyFromSeed(seed)
+	return base64.URLEncoding.EncodeToString(ed25519.Sign(priv, []byte(msg)))
+}
+
+func mustJSONString(t *testing.T, s string) string {
+	t.Helper()
+	b, err := json.Marshal(s)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return string(b)
+}
+
+func envelopeWithSigningMeta(t *testing.T, method string, params []byte, from, nonce, sig string, ts int64) []byte {
+	t.Helper()
+	var doc map[string]any
+	if err := json.Unmarshal(params, &doc); err != nil {
+		t.Fatal(err)
+	}
+	msg, ok := doc["message"].(map[string]any)
+	if !ok {
+		t.Fatalf("params have no message object: %s", params)
+	}
+	meta, _ := msg["metadata"].(map[string]any)
+	if meta == nil {
+		meta = map[string]any{}
+		msg["metadata"] = meta
+	}
+	meta["x-ax-from"] = from
+	meta["x-ax-nonce"] = nonce
+	meta["x-ax-sig"] = sig
+	meta["x-ax-ts"] = ts
+	raw, err := json.Marshal(doc)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return rpcEnvelope(t, method, raw)
+}
+
+func TestPre02RawPayloadHash(t *testing.T) {
+	method := protocol.MethodSendMessage
+	const nonce = "pre02-nonce"
+
+	canonical := []byte(`{"message":{"parts":[{"kind":"text","text":"hi"}],"role":"user"}}`)
+	pretty := []byte("{\n  \"message\": {\n    \"role\": \"user\",\n    \"parts\": [{\"kind\": \"text\", \"text\": \"hi\"}]\n  }\n}")
+	structParams := protocol.SendMessageParams{Message: protocol.NewTextMessage("hi")}
+	structJSON, err := json.Marshal(structParams)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	e := setupSigEnv(t)
+	ts := time.Now().UnixMilli()
+
+	// The helper matches 0.2 SignMessage when the params are already canonical.
+	current, err := e.sender.SignMessageAt(e.fromURI, "", method, nonce, ts, canonical)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := pre02Sign(t, e.sender, e.fromURI, "", method, nonce, ts, canonical); got != current {
+		t.Fatal("pre-0.2 hash of canonical params should match the current hash")
+	}
+
+	t.Run("already canonical raw hash with empty to", func(t *testing.T) {
+		body := envelopeWithSigningMeta(t, method, canonical, e.fromURI, nonce, current, ts)
+		status, respBody, hits := e.route(t, e.targetID, body, false)
+		if status != http.StatusOK || hits != 1 {
+			t.Fatalf("status %d hits %d: %s", status, hits, respBody)
+		}
+	})
+
+	t.Run("pretty-printed raw hash", func(t *testing.T) {
+		sig := pre02Sign(t, e.sender, e.fromURI, "", method, "pretty-nonce", ts, pretty)
+		body := envelopeWithSigningMeta(t, method, pretty, e.fromURI, "pretty-nonce", sig, ts)
+		status, respBody, hits := e.route(t, e.targetID, body, false)
+		if status != http.StatusForbidden || hits != 0 || !strings.Contains(respBody, "signature verification failed") {
+			t.Fatalf("status %d hits %d: %s", status, hits, respBody)
+		}
+	})
+
+	t.Run("SendMessageParams struct raw hash", func(t *testing.T) {
+		// encoding/json writes role before parts. Canonical order is parts then role.
+		sig := pre02Sign(t, e.sender, e.fromURI, "", method, "struct-nonce", ts, structJSON)
+		body := envelopeWithSigningMeta(t, method, structJSON, e.fromURI, "struct-nonce", sig, ts)
+		status, respBody, hits := e.route(t, e.targetID, body, false)
+		if status != http.StatusForbidden || hits != 0 || !strings.Contains(respBody, "signature verification failed") {
+			t.Fatalf("status %d hits %d: %s\nsigned bytes: %s", status, hits, respBody, structJSON)
+		}
+		if e.credits(t) != 90 {
+			t.Fatalf("rejected legacy signature was billed, credits %v", e.credits(t))
+		}
+	})
+}
+
+func TestNonceCacheFullDoesNotBill(t *testing.T) {
+	cache := platform.NewMemoryNonceCache()
+	cache.SetLimit(1)
+	e := setupSigEnv(t, platform.WithNonceCache(cache))
+	first := signedBody(t, e.sender, e.fromURI, e.toURI, protocol.MethodSendMessage, textParams("one"))
+	status, respBody, hits := e.route(t, e.targetID, first, false)
+	if status != http.StatusOK || hits != 1 {
+		t.Fatalf("first status %d hits %d: %s", status, hits, respBody)
+	}
+	second := signedBody(t, e.sender, e.fromURI, e.toURI, protocol.MethodSendMessage, textParams("two"))
+	status, respBody, hits = e.route(t, e.targetID, second, false)
+	if status != http.StatusForbidden || hits != 0 || !strings.Contains(respBody, "nonce cache full") {
+		t.Fatalf("full cache status %d hits %d: %s", status, hits, respBody)
+	}
+	if got := e.credits(t); got != 90 {
+		t.Fatalf("full cache billed the second call, credits %v", got)
 	}
 }

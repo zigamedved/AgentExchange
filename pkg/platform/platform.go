@@ -83,9 +83,10 @@ func WithLogger(l *slog.Logger) Option {
 
 // WithRequireSignatures rejects routed calls that are unsigned, whose sender
 // is not in the registry, or whose sender has no public key. Signatures must
-// be bound to the target agent; a legacy signature over an empty "to" is
-// rejected. The default is off, because both rules change the protocol for
-// existing clients.
+// be bound to the target agent; a signature over an empty "to" is rejected.
+// The default is off, because those rules change the protocol for existing
+// clients. The 0.2 payload hash is a separate break and applies either way:
+// a pre-0.2 signature over raw, non-canonical params does not verify. See SPEC §4.3.
 func WithRequireSignatures(enabled bool) Option {
 	return func(c *Config) {
 		c.RequireSignatures = enabled
@@ -108,7 +109,9 @@ func WithSignatureFreshness(d time.Duration) Option {
 }
 
 // WithNonceCache sets the replay cache for (from, nonce) pairs.
-// The default is an in-memory cache.
+// The default is MemoryNonceCache, which forgets every pair when the process
+// restarts. Pass a durable implementation when a nonce must stay spent across
+// restarts.
 func WithNonceCache(cache NonceCache) Option {
 	return func(c *Config) { c.NonceCache = cache }
 }

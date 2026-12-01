@@ -220,7 +220,7 @@ examples/
 | `WithRequireSignatures(b)` | Reject unsigned calls, unknown senders, and signatures not bound to the target agent | `false` |
 | `WithSignatureVerification(b)` | Same switch as `WithRequireSignatures`. Previously stored and ignored | `false` |
 | `WithSignatureFreshness(d)` | How far `x-ax-ts` may drift from now. Nonces are remembered for the same duration | `5m` |
-| `WithNonceCache(c)` | Replay cache for `(from, nonce)` pairs | in-memory |
+| `WithNonceCache(c)` | Replay cache for `(from, nonce)` pairs. Default is in-memory and is lost on restart | in-memory |
 | `WithLogger(l)` | Custom slog logger | `slog.Default()` |
 
 ### Message signatures
@@ -240,7 +240,9 @@ client := axhttp.NewClient(routeURL, apiKey).
     WithSigner(id, "agent://org-a/sender", "agent://org-b/writer")
 ```
 
-`WithRequireSignatures` is off by default. Turning it on also refuses the older signature shape that used an empty target. See [SPEC.md](SPEC.md) §4.3.
+`WithRequireSignatures` is off by default, so unsigned calls keep working. Signed calls are a 0.2.0 break either way: the payload hash is canonical JSON, not the raw bytes `SignMessage` used to hash. A signature over `json.Marshal` of a `protocol.SendMessageParams` struct does not verify, even with an empty target. Sign with `WithSigner` or `AttachSignature`.
+
+The default nonce cache is in-memory. A process restart forgets used nonces, so a signed call can be billed again until its timestamp leaves the freshness window. Pass `WithNonceCache` with a durable store when single-use is a billing guarantee. See [SPEC.md](SPEC.md) §4.3.
 
 ### Interfaces
 

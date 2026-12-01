@@ -36,12 +36,17 @@ func (p *Platform) clock() time.Time {
 
 // verifyMessageSignature checks x-ax-sig on a routed call.
 // toURI is the agent the call was routed to. A signature bound to a different
-// agent does not verify. When require-signatures is off, a legacy signature
-// computed with an empty "to" is still accepted.
+// agent does not verify.
+//
+// The payload hash is the 0.2 canonical form. A pre-0.2 signature over raw
+// params bytes verifies only when those bytes are already canonical. An empty
+// "to" is accepted in that case while require-signatures is off, and rejected
+// when it is on. There is no fallback to the raw SHA-256 used before 0.2.
 //
 // Unsigned calls are allowed unless require-signatures is on. A present
 // signature is always checked for freshness, and a signature that verifies
-// consumes its (from, nonce) pair so it cannot be replayed and billed again.
+// consumes its (from, nonce) pair so it cannot be replayed and billed again
+// by this process.
 func (p *Platform) verifyMessageSignature(body []byte, toURI string) error {
 	var rpc struct {
 		Method string `json:"method"`
@@ -117,8 +122,14 @@ func (p *Platform) verifyMessageSignature(body []byte, toURI string) error {
 		return fmt.Errorf("signature verification failed for %s: %w", fromURI, err)
 	}
 
-	if p.config.NonceCache != nil && p.config.NonceCache.Use(fromURI, nonce, p.freshnessWindow()) {
-		return fmt.Errorf("nonce already used")
+	if p.config.NonceCache != nil {
+		replay, err := p.config.NonceCache.Use(fromURI, nonce, p.freshnessWindow())
+		if err != nil {
+			return fmt.Errorf("nonce cache: %w", err)
+		}
+		if replay {
+			return fmt.Errorf("nonce already used")
+		}
 	}
 
 	p.logger.Info("signature verified", "from", fromURI, "to", toURI, "legacy_to", legacy)

@@ -1,6 +1,7 @@
 package platform
 
 import (
+	"fmt"
 	"sync"
 	"time"
 )
@@ -11,32 +12,59 @@ import (
 // billed again for long.
 const DefaultSignatureFreshness = 5 * time.Minute
 
+// DefaultNonceCacheLimit is the maximum number of live entries in the
+// default in-memory cache. When the cache is full, new signed calls are
+// rejected instead of dropping a nonce that is still inside its ttl.
+const DefaultNonceCacheLimit = 65536
+
 // NonceCache remembers recent (from, nonce) pairs so a verified signature
 // cannot be accepted twice. Implementations must expire entries.
+//
+// The default implementation is process-local. A restart forgets every pair,
+// so the same signed call can be accepted again until its timestamp leaves
+// the freshness window. That is not a single-use billing guarantee. A
+// deployment that needs one should pass WithNonceCache with an implementation
+// that persists across process restarts.
 type NonceCache interface {
-	// Use records (from, nonce) for ttl. It returns true when that pair is
-	// already recorded and has not expired.
-	Use(from, nonce string, ttl time.Duration) (replay bool)
+	// Use records (from, nonce) for ttl. replay is true when that pair is
+	// already recorded and has not expired. A non-nil error means the pair
+	// was not stored; the platform rejects the call and does not bill it.
+	Use(from, nonce string, ttl time.Duration) (replay bool, err error)
 }
 
 // MemoryNonceCache is the default in-memory NonceCache.
+//
+// Entries live only in this process. Creating a new cache, or restarting
+// the platform, accepts nonces the previous cache had already used.
+// SetLimit caps memory; the default is DefaultNonceCacheLimit.
 type MemoryNonceCache struct {
-	mu   sync.Mutex
-	now  func() time.Time
-	seen map[string]time.Time
+	mu    sync.Mutex
+	now   func() time.Time
+	seen  map[string]time.Time
+	limit int
 }
 
 // NewMemoryNonceCache returns an empty cache. Entries expire when Use is
-// called after their ttl.
+// called after their ttl. The cache stops accepting new pairs once it holds
+// DefaultNonceCacheLimit live entries.
 func NewMemoryNonceCache() *MemoryNonceCache {
 	return &MemoryNonceCache{
-		now:  time.Now,
-		seen: make(map[string]time.Time),
+		now:   time.Now,
+		seen:  make(map[string]time.Time),
+		limit: DefaultNonceCacheLimit,
 	}
 }
 
+// SetLimit caps live entries. A limit of zero or less means unlimited.
+// The change applies to later Use calls.
+func (c *MemoryNonceCache) SetLimit(n int) {
+	c.mu.Lock()
+	c.limit = n
+	c.mu.Unlock()
+}
+
 // Use records (from, nonce) until ttl has elapsed.
-func (c *MemoryNonceCache) Use(from, nonce string, ttl time.Duration) bool {
+func (c *MemoryNonceCache) Use(from, nonce string, ttl time.Duration) (bool, error) {
 	if ttl <= 0 {
 		ttl = DefaultSignatureFreshness
 	}
@@ -55,8 +83,11 @@ func (c *MemoryNonceCache) Use(from, nonce string, ttl time.Duration) bool {
 		}
 	}
 	if exp, ok := c.seen[key]; ok && now.Before(exp) {
-		return true
+		return true, nil
+	}
+	if c.limit > 0 && len(c.seen) >= c.limit {
+		return false, fmt.Errorf("nonce cache full (%d entries)", c.limit)
 	}
 	c.seen[key] = now.Add(ttl)
-	return false
+	return false, nil
 }
