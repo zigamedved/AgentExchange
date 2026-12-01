@@ -76,6 +76,52 @@ func TestLegacyRawParamsKeepsOtherMetadata(t *testing.T) {
 	}
 }
 
+func TestLegacyRawParamsDropsRunOfSigningKeys(t *testing.T) {
+	// json.Marshal of a metadata map writes a kept field first, then the
+	// signing keys. Each per-key span overlaps the next, and the last key
+	// used to survive.
+	cases := []struct {
+		name string
+		src  string
+		want string
+	}{
+		{
+			name: "kept field then four signing keys",
+			src:  `{"message":{"metadata":{"purpose":"keep  me","x-ax-from":"f","x-ax-nonce":"n","x-ax-sig":"s","x-ax-ts":1}}}`,
+			want: `{"message":{"metadata":{"purpose":"keep  me"}}}`,
+		},
+		{
+			name: "space before the comma of a trailing run",
+			src:  `{"message":{"metadata":{"purpose":"keep" , "x-ax-sig":"s","x-ax-ts":1}}}`,
+			want: `{"message":{"metadata":{"purpose":"keep"}}}`,
+		},
+		{
+			name: "signing keys then a kept field",
+			src:  `{"message":{"metadata":{"x-ax-from":"f","x-ax-sig":"s","purpose":"keep"}}}`,
+			want: `{"message":{"metadata":{"purpose":"keep"}}}`,
+		},
+		{
+			name: "signing keys between kept fields",
+			src:  `{"message":{"metadata":{"a":1,"x-ax-from":"f","x-ax-nonce":"n","b":2}}}`,
+			want: `{"message":{"metadata":{"a":1,"b":2}}}`,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := legacyRawParams([]byte(tc.src))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !bytes.Equal(got, []byte(tc.want)) {
+				t.Fatalf("got %s\nwant %s", got, tc.want)
+			}
+			if bytes.Contains(got, []byte("x-ax-")) {
+				t.Fatalf("signing key still present: %s", got)
+			}
+		})
+	}
+}
+
 func TestLegacyRawParamsDropsEmptyMessage(t *testing.T) {
 	src := []byte(`{"product":"widget","message":{"metadata":{"x-ax-nonce":"n"}}}`)
 	got, err := legacyRawParams(src)

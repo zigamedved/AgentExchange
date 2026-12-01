@@ -288,7 +288,7 @@ func legacyRawParams(paramsJSON []byte) ([]byte, error) {
 	if len(cuts) == 0 {
 		return append([]byte(nil), paramsJSON...), nil
 	}
-	return applyCuts(paramsJSON, cuts), nil
+	return applyCuts(paramsJSON, cuts)
 }
 
 // byteCut is a half-open range of params bytes to delete.
@@ -443,24 +443,20 @@ func metadataCuts(root []parsedMember) []byteCut {
 	if meta == nil {
 		return nil
 	}
-	var dropped []parsedMember
+	dropped := 0
 	kept := 0
 	for _, m := range meta.child {
 		if signingMetaKey(m.key) {
-			dropped = append(dropped, m)
+			dropped++
 		} else {
 			kept++
 		}
 	}
-	if len(dropped) == 0 {
+	if dropped == 0 {
 		return nil
 	}
 	if kept > 0 {
-		cuts := make([]byteCut, 0, len(dropped))
-		for _, m := range dropped {
-			cuts = append(cuts, memberSpan(m))
-		}
-		return cuts
+		return spansForDropped(meta.child)
 	}
 	// The metadata object held only signing keys. Drop the member, and drop
 	// message itself when it existed only to carry that object.
@@ -500,19 +496,73 @@ func memberSpan(m parsedMember) byteCut {
 	return byteCut{m.keyStart, m.valueEnd}
 }
 
-func applyCuts(src []byte, cuts []byteCut) []byte {
-	sort.Slice(cuts, func(i, j int) bool { return cuts[i].start < cuts[j].start })
-	var buf bytes.Buffer
-	prev := 0
-	for _, c := range cuts {
-		if c.start < prev || c.end < c.start || c.end > len(src) {
+// spansForDropped removes each run of signing keys in one span. A per-key
+// span overlaps the next one: a non-last key includes its trailing comma, and
+// the following last key starts at that same comma. One span for the run
+// deletes every key in it.
+func spansForDropped(members []parsedMember) []byteCut {
+	var cuts []byteCut
+	for i := 0; i < len(members); {
+		if !signingMetaKey(members[i].key) {
+			i++
 			continue
 		}
-		buf.Write(src[prev:c.start])
-		prev = c.end
+		start := i
+		for i < len(members) && signingMetaKey(members[i].key) {
+			i++
+		}
+		cuts = append(cuts, droppedRunSpan(members, start, i))
 	}
-	buf.Write(src[prev:])
-	return buf.Bytes()
+	return cuts
+}
+
+func droppedRunSpan(members []parsedMember, start, end int) byteCut {
+	first := members[start]
+	last := members[end-1]
+	if end == len(members) {
+		// Trailing run. Start at the previous value so whitespace before the
+		// separating comma is removed with the keys.
+		if start > 0 {
+			return byteCut{members[start-1].valueEnd, last.valueEnd}
+		}
+		return byteCut{first.keyStart, last.valueEnd}
+	}
+	if last.commaAfter >= 0 {
+		return byteCut{first.keyStart, last.commaAfter + 1}
+	}
+	return byteCut{first.keyStart, last.valueEnd}
+}
+
+func applyCuts(src []byte, cuts []byteCut) ([]byte, error) {
+	sort.Slice(cuts, func(i, j int) bool { return cuts[i].start < cuts[j].start })
+	merged := make([]byteCut, 0, len(cuts))
+	for _, c := range cuts {
+		if c.start < 0 || c.end < c.start || c.end > len(src) {
+			return nil, fmt.Errorf("invalid params cut [%d,%d)", c.start, c.end)
+		}
+		if len(merged) == 0 {
+			merged = append(merged, c)
+			continue
+		}
+		prev := &merged[len(merged)-1]
+		// Overlap or adjacency. Extending is required: skipping would leave
+		// the later signing key in the hash.
+		if c.start <= prev.end {
+			if c.end > prev.end {
+				prev.end = c.end
+			}
+			continue
+		}
+		merged = append(merged, c)
+	}
+	var buf bytes.Buffer
+	at := 0
+	for _, c := range merged {
+		buf.Write(src[at:c.start])
+		at = c.end
+	}
+	buf.Write(src[at:])
+	return buf.Bytes(), nil
 }
 
 // canonicalPayload returns canonical JSON for the signed payload.
