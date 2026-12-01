@@ -654,6 +654,41 @@ func mustJSONString(t *testing.T, s string) string {
 	return string(b)
 }
 
+// spliceSigningMeta inserts signing metadata before the message object's
+// closing brace without remarshaling, so whitespace and key order stay put.
+func spliceSigningMeta(t *testing.T, method string, params []byte, from, nonce, sig string, ts int64) []byte {
+	t.Helper()
+	meta, err := json.Marshal(map[string]any{
+		identity.MetaFrom:      from,
+		identity.MetaNonce:     nonce,
+		identity.MetaSignature: sig,
+		identity.MetaTimestamp: ts,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	needle := []byte("\n  }\n}")
+	insert := append([]byte(",\n    \"metadata\": "), meta...)
+	insert = append(insert, needle...)
+	spliced := bytes.Replace(params, needle, insert, 1)
+	if bytes.Equal(spliced, params) {
+		t.Fatalf("metadata was not spliced into %s", params)
+	}
+	// json.Marshal compacts RawMessage, which would erase the whitespace this
+	// case exists to preserve. Assemble the envelope around the spliced bytes.
+	methodJSON, err := json.Marshal(method)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var buf bytes.Buffer
+	buf.WriteString(`{"jsonrpc":"2.0","id":"1","method":`)
+	buf.Write(methodJSON)
+	buf.WriteString(`,"params":`)
+	buf.Write(spliced)
+	buf.WriteByte('}')
+	return buf.Bytes()
+}
+
 func envelopeWithSigningMeta(t *testing.T, method string, params []byte, from, nonce, sig string, ts int64) []byte {
 	t.Helper()
 	var doc map[string]any
@@ -713,19 +748,24 @@ func TestPre02RawPayloadHash(t *testing.T) {
 	})
 
 	t.Run("pretty-printed raw hash", func(t *testing.T) {
-		sig := pre02Sign(t, e.sender, e.fromURI, "", method, "pretty-nonce", ts, pretty)
-		body := envelopeWithSigningMeta(t, method, pretty, e.fromURI, "pretty-nonce", sig, ts)
+		const nonce = "pretty-nonce"
+		sig := pre02Sign(t, e.sender, e.fromURI, "", method, nonce, ts, pretty)
+		body := spliceSigningMeta(t, method, pretty, e.fromURI, nonce, sig, ts)
 		status, respBody, hits := e.route(t, e.targetID, body, false)
-		if status != http.StatusForbidden || hits != 0 || !strings.Contains(respBody, "signature verification failed") {
+		if status != http.StatusOK || hits != 1 {
 			t.Fatalf("status %d hits %d: %s", status, hits, respBody)
+		}
+		status, respBody, hits = e.route(t, e.targetID, body, false)
+		if status != http.StatusForbidden || hits != 0 || !strings.Contains(respBody, "nonce already used") {
+			t.Fatalf("replay status %d hits %d: %s", status, hits, respBody)
 		}
 	})
 
 	t.Run("SendMessageParams struct raw hash", func(t *testing.T) {
 		// encoding/json writes role before parts. Canonical order is parts then role.
 		// This is main's SignMessage: raw SHA-256 of SendMessageParams /
-		// NewTextMessage, empty "to". The canonical subtest above already
-		// billed once, so credits are 90 before this call.
+		// NewTextMessage, empty "to". The canonical and pretty subtests above
+		// already billed, so credits are 80 before this call.
 		if !bytes.Contains(structJSON, []byte(`"role":"user","parts":`)) {
 			t.Fatalf("SendMessageParams JSON %s is not struct field order", structJSON)
 		}
@@ -736,14 +776,14 @@ func TestPre02RawPayloadHash(t *testing.T) {
 		if status != http.StatusOK || hits != 1 {
 			t.Fatalf("status %d hits %d: %s\nsigned bytes: %s", status, hits, respBody, structJSON)
 		}
-		if got := e.credits(t); got != 80 {
-			t.Fatalf("credits %v, want 80", got)
+		if got := e.credits(t); got != 70 {
+			t.Fatalf("credits %v, want 70", got)
 		}
 		status, respBody, hits = e.route(t, e.targetID, body, false)
 		if status != http.StatusForbidden || hits != 0 || !strings.Contains(respBody, "nonce already used") {
 			t.Fatalf("replay status %d hits %d: %s", status, hits, respBody)
 		}
-		if got := e.credits(t); got != 80 {
+		if got := e.credits(t); got != 70 {
 			t.Fatalf("replay billed again, credits %v", got)
 		}
 	})
@@ -792,7 +832,7 @@ func TestPre02RawPayloadHash(t *testing.T) {
 		if status != http.StatusForbidden || hits != 0 || !strings.Contains(respBody, "signature verification failed") {
 			t.Fatalf("status %d hits %d: %s", status, hits, respBody)
 		}
-		if got := e.credits(t); got != 80 {
+		if got := e.credits(t); got != 70 {
 			t.Fatalf("tampered call was billed, credits %v", got)
 		}
 	})
@@ -805,7 +845,7 @@ func TestPre02RawPayloadHash(t *testing.T) {
 		if status != http.StatusForbidden || hits != 0 || !strings.Contains(respBody, "signature verification failed") {
 			t.Fatalf("forward status %d hits %d: %s", status, hits, respBody)
 		}
-		if got := e.credits(t); got != 80 {
+		if got := e.credits(t); got != 70 {
 			t.Fatalf("forward billed, credits %v", got)
 		}
 		status, respBody, hits = e.route(t, e.targetID, body, false)

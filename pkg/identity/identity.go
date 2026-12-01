@@ -83,8 +83,8 @@ type SigningInput struct {
 // signature in params.message.metadata afterwards.
 //
 // This hash changed in protocol 0.2. Earlier signatures hashed the raw params
-// bytes. The platform still accepts that hash while require-signatures is off.
-// See SPEC §4.3.
+// bytes, including their whitespace and key order. The platform still accepts
+// that hash while require-signatures is off. See SPEC §4.3.
 func (id *Identity) SignMessage(from, to, method string, paramsJSON []byte) (sig, nonce string, ts int64, err error) {
 	nonce = uuid.New().String()
 	ts = time.Now().UnixMilli()
@@ -148,10 +148,11 @@ func VerifyMessage(pubKeyB64, from, to, method, nonce string, ts int64, paramsJS
 }
 
 // VerifyRawMessage verifies a pre-0.2 signature. The payload hash is the
-// SHA-256 of paramsJSON after the signing-metadata keys are removed, with
-// every other key left in its original order. That is the hash SignMessage
-// computed before protocol 0.2, over the params bytes from before those
-// keys were attached.
+// SHA-256 of paramsJSON after the signing-metadata keys are removed in place.
+// Every other byte is left as it was: key order, whitespace, and escaped
+// strings do not change. That is the hash SignMessage computed before
+// protocol 0.2, over the params bytes from before those keys were attached.
+// A duplicate object key is rejected.
 func VerifyRawMessage(pubKeyB64, from, to, method, nonce string, ts int64, paramsJSON []byte, sigB64 string) error {
 	payload, err := rawPayloadHex(paramsJSON)
 	if err != nil {
@@ -246,6 +247,13 @@ func LoadOrCreate(path string) (*Identity, error) {
 
 // payloadHex is the SHA-256 hex of the canonical params, excluding signing metadata.
 func payloadHex(paramsJSON []byte) (string, error) {
+	if len(bytes.TrimSpace(paramsJSON)) != 0 {
+		// Same structural checks as the raw hash, including duplicate keys.
+		// A second message key must not verify under last-key-wins.
+		if _, err := signingCuts(paramsJSON); err != nil {
+			return "", err
+		}
+	}
 	canonical, err := canonicalPayload(paramsJSON)
 	if err != nil {
 		return "", err
@@ -255,7 +263,7 @@ func payloadHex(paramsJSON []byte) (string, error) {
 }
 
 // rawPayloadHex is the pre-0.2 payload hash: SHA-256 of the params with
-// signing metadata removed and the remaining keys in their original order.
+// signing metadata removed and every remaining byte left unchanged.
 func rawPayloadHex(paramsJSON []byte) (string, error) {
 	raw, err := legacyRawParams(paramsJSON)
 	if err != nil {
@@ -265,185 +273,246 @@ func rawPayloadHex(paramsJSON []byte) (string, error) {
 	return fmt.Sprintf("%x", sum), nil
 }
 
-// legacyRawParams drops signing metadata without sorting keys, so the result
-// matches json.Marshal of a typed value from before those keys were attached.
+// legacyRawParams drops signing metadata without rewriting any other byte.
+// Whitespace and key order of the remaining JSON stay as they were, which is
+// what pre-0.2 SignMessage hashed before those keys were attached. An empty
+// metadata object, or a message that only existed to hold it, is removed too.
 func legacyRawParams(paramsJSON []byte) ([]byte, error) {
 	if len(bytes.TrimSpace(paramsJSON)) == 0 {
 		return append([]byte(nil), paramsJSON...), nil
 	}
-	dec := json.NewDecoder(bytes.NewReader(paramsJSON))
+	cuts, err := signingCuts(paramsJSON)
+	if err != nil {
+		return nil, err
+	}
+	if len(cuts) == 0 {
+		return append([]byte(nil), paramsJSON...), nil
+	}
+	return applyCuts(paramsJSON, cuts), nil
+}
+
+// byteCut is a half-open range of params bytes to delete.
+type byteCut struct{ start, end int }
+
+// parsedMember is one object member located in the original params bytes.
+type parsedMember struct {
+	key         string
+	commaBefore int // index of the comma before this member, or -1
+	keyStart    int // index of the key's opening quote
+	valueEnd    int // offset just after the value
+	commaAfter  int // index of the comma after this member, or -1
+	child       []parsedMember
+}
+
+// signingCuts returns ranges covering the signing-metadata members.
+// Removing them leaves every other byte, including whitespace and key order.
+// A duplicate object key is an error so a second message body cannot ride
+// along under encoding/json's last-key-wins rule.
+func signingCuts(src []byte) ([]byteCut, error) {
+	dec := json.NewDecoder(bytes.NewReader(src))
 	dec.UseNumber()
-	v, err := parseOrdered(dec)
+	root, end, err := readJSONValue(dec, src)
 	if err != nil {
 		return nil, fmt.Errorf("params json: %w", err)
 	}
-	stripOrderedSigningMetadata(v)
-	return encodeOrdered(v)
+	if rest := bytes.TrimSpace(src[end:]); len(rest) != 0 {
+		return nil, fmt.Errorf("params json: trailing data")
+	}
+	return metadataCuts(root), nil
 }
 
-type orderedObject struct {
-	keys []string
-	vals []any
+func readJSONValue(dec *json.Decoder, src []byte) ([]parsedMember, int, error) {
+	tok, err := dec.Token()
+	if err != nil {
+		return nil, 0, err
+	}
+	delim, ok := tok.(json.Delim)
+	if !ok {
+		return nil, decoderOffset(dec), nil
+	}
+	switch delim {
+	case '{':
+		members, err := readJSONObject(dec, src)
+		if err != nil {
+			return nil, 0, err
+		}
+		return members, decoderOffset(dec), nil
+	case '[':
+		for dec.More() {
+			if _, _, err := readJSONValue(dec, src); err != nil {
+				return nil, 0, err
+			}
+		}
+		if _, err := dec.Token(); err != nil {
+			return nil, 0, err
+		}
+		return nil, decoderOffset(dec), nil
+	default:
+		return nil, 0, fmt.Errorf("unexpected delimiter %q", delim)
+	}
 }
 
-func parseOrdered(dec *json.Decoder) (any, error) {
+func readJSONObject(dec *json.Decoder, src []byte) ([]parsedMember, error) {
+	var members []parsedMember
+	seen := map[string]struct{}{}
+	for dec.More() {
+		pre := decoderOffset(dec)
+		keyTok, err := dec.Token()
+		if err != nil {
+			return nil, err
+		}
+		key, ok := keyTok.(string)
+		if !ok {
+			return nil, fmt.Errorf("object key")
+		}
+		if _, dup := seen[key]; dup {
+			return nil, fmt.Errorf("duplicate object key %q", key)
+		}
+		seen[key] = struct{}{}
+		keyEnd := decoderOffset(dec)
+		keyStart := locateKey(src, pre, keyEnd)
+		child, valueEnd, err := readJSONValue(dec, src)
+		if err != nil {
+			return nil, err
+		}
+		commaAfter := -1
+		if i := skipJSONSpace(src, valueEnd); i < len(src) && src[i] == ',' {
+			commaAfter = i
+		}
+		members = append(members, parsedMember{
+			key:         key,
+			commaBefore: indexByteBetween(src, pre, keyStart, ','),
+			keyStart:    keyStart,
+			valueEnd:    valueEnd,
+			commaAfter:  commaAfter,
+			child:       child,
+		})
+	}
 	tok, err := dec.Token()
 	if err != nil {
 		return nil, err
 	}
-	switch t := tok.(type) {
-	case json.Delim:
-		switch t {
-		case '{':
-			obj := &orderedObject{}
-			for dec.More() {
-				keyTok, err := dec.Token()
-				if err != nil {
-					return nil, err
-				}
-				key, ok := keyTok.(string)
-				if !ok {
-					return nil, fmt.Errorf("object key")
-				}
-				val, err := parseOrdered(dec)
-				if err != nil {
-					return nil, err
-				}
-				obj.keys = append(obj.keys, key)
-				obj.vals = append(obj.vals, val)
-			}
-			if _, err := dec.Token(); err != nil {
-				return nil, err
-			}
-			return obj, nil
-		case '[':
-			var arr []any
-			for dec.More() {
-				el, err := parseOrdered(dec)
-				if err != nil {
-					return nil, err
-				}
-				arr = append(arr, el)
-			}
-			if _, err := dec.Token(); err != nil {
-				return nil, err
-			}
-			return arr, nil
+	if delim, ok := tok.(json.Delim); !ok || delim != '}' {
+		return nil, fmt.Errorf("want closing brace")
+	}
+	return members, nil
+}
+
+func decoderOffset(dec *json.Decoder) int {
+	return int(dec.InputOffset())
+}
+
+func locateKey(src []byte, pre, keyEnd int) int {
+	i := skipJSONSpace(src, pre)
+	if i < keyEnd && i < len(src) && src[i] == ',' {
+		i = skipJSONSpace(src, i+1)
+	}
+	return i
+}
+
+func skipJSONSpace(src []byte, i int) int {
+	for i < len(src) {
+		switch src[i] {
+		case ' ', '\n', '\r', '\t':
+			i++
 		default:
-			return nil, fmt.Errorf("unexpected delimiter")
-		}
-	default:
-		return tok, nil
-	}
-}
-
-func stripOrderedSigningMetadata(v any) {
-	root, ok := v.(*orderedObject)
-	if !ok {
-		return
-	}
-	msgIdx := root.index("message")
-	if msgIdx < 0 {
-		return
-	}
-	msg, ok := root.vals[msgIdx].(*orderedObject)
-	if !ok {
-		return
-	}
-	metaIdx := msg.index("metadata")
-	if metaIdx >= 0 {
-		if meta, ok := msg.vals[metaIdx].(*orderedObject); ok {
-			meta.deleteKeys(MetaSignature, MetaFrom, MetaNonce, MetaTimestamp)
-			if len(meta.keys) == 0 {
-				msg.deleteAt(metaIdx)
-			}
+			return i
 		}
 	}
-	if len(msg.keys) == 0 {
-		root.deleteAt(msgIdx)
-	}
+	return i
 }
 
-func (o *orderedObject) index(key string) int {
-	for i, k := range o.keys {
-		if k == key {
+func indexByteBetween(src []byte, from, to int, b byte) int {
+	if to > len(src) {
+		to = len(src)
+	}
+	for i := from; i < to; i++ {
+		if src[i] == b {
 			return i
 		}
 	}
 	return -1
 }
 
-func (o *orderedObject) deleteKeys(drop ...string) {
-	skip := make(map[string]struct{}, len(drop))
-	for _, k := range drop {
-		skip[k] = struct{}{}
+func metadataCuts(root []parsedMember) []byteCut {
+	msg := memberByKey(root, "message")
+	if msg == nil {
+		return nil
 	}
-	keys := make([]string, 0, len(o.keys))
-	vals := make([]any, 0, len(o.vals))
-	for i, k := range o.keys {
-		if _, ok := skip[k]; ok {
+	meta := memberByKey(msg.child, "metadata")
+	if meta == nil {
+		return nil
+	}
+	var dropped []parsedMember
+	kept := 0
+	for _, m := range meta.child {
+		if signingMetaKey(m.key) {
+			dropped = append(dropped, m)
+		} else {
+			kept++
+		}
+	}
+	if len(dropped) == 0 {
+		return nil
+	}
+	if kept > 0 {
+		cuts := make([]byteCut, 0, len(dropped))
+		for _, m := range dropped {
+			cuts = append(cuts, memberSpan(m))
+		}
+		return cuts
+	}
+	// The metadata object held only signing keys. Drop the member, and drop
+	// message itself when it existed only to carry that object.
+	if len(msg.child) == 1 {
+		return []byteCut{memberSpan(*msg)}
+	}
+	return []byteCut{memberSpan(*meta)}
+}
+
+func memberByKey(members []parsedMember, key string) *parsedMember {
+	for i := range members {
+		if members[i].key == key {
+			return &members[i]
+		}
+	}
+	return nil
+}
+
+func signingMetaKey(key string) bool {
+	switch key {
+	case MetaSignature, MetaFrom, MetaNonce, MetaTimestamp:
+		return true
+	default:
+		return false
+	}
+}
+
+// memberSpan covers one object member and the comma that separates it from
+// its neighbor, so the remaining JSON stays valid and otherwise unchanged.
+func memberSpan(m parsedMember) byteCut {
+	if m.commaAfter >= 0 {
+		return byteCut{m.keyStart, m.commaAfter + 1}
+	}
+	if m.commaBefore >= 0 {
+		return byteCut{m.commaBefore, m.valueEnd}
+	}
+	return byteCut{m.keyStart, m.valueEnd}
+}
+
+func applyCuts(src []byte, cuts []byteCut) []byte {
+	sort.Slice(cuts, func(i, j int) bool { return cuts[i].start < cuts[j].start })
+	var buf bytes.Buffer
+	prev := 0
+	for _, c := range cuts {
+		if c.start < prev || c.end < c.start || c.end > len(src) {
 			continue
 		}
-		keys = append(keys, k)
-		vals = append(vals, o.vals[i])
+		buf.Write(src[prev:c.start])
+		prev = c.end
 	}
-	o.keys = keys
-	o.vals = vals
-}
-
-func (o *orderedObject) deleteAt(i int) {
-	o.keys = append(o.keys[:i], o.keys[i+1:]...)
-	o.vals = append(o.vals[:i], o.vals[i+1:]...)
-}
-
-func encodeOrdered(v any) ([]byte, error) {
-	var buf bytes.Buffer
-	if err := writeOrdered(&buf, v); err != nil {
-		return nil, err
-	}
-	return buf.Bytes(), nil
-}
-
-func writeOrdered(buf *bytes.Buffer, v any) error {
-	switch n := v.(type) {
-	case *orderedObject:
-		buf.WriteByte('{')
-		for i, k := range n.keys {
-			kb, err := json.Marshal(k)
-			if err != nil {
-				return err
-			}
-			buf.Write(kb)
-			buf.WriteByte(':')
-			if err := writeOrdered(buf, n.vals[i]); err != nil {
-				return err
-			}
-			if i < len(n.keys)-1 {
-				buf.WriteByte(',')
-			}
-		}
-		buf.WriteByte('}')
-		return nil
-	case []any:
-		buf.WriteByte('[')
-		for i, el := range n {
-			if err := writeOrdered(buf, el); err != nil {
-				return err
-			}
-			if i < len(n)-1 {
-				buf.WriteByte(',')
-			}
-		}
-		buf.WriteByte(']')
-		return nil
-	default:
-		b, err := json.Marshal(n)
-		if err != nil {
-			return err
-		}
-		buf.Write(b)
-		return nil
-	}
+	buf.Write(src[prev:])
+	return buf.Bytes()
 }
 
 // canonicalPayload returns canonical JSON for the signed payload.

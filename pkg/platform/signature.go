@@ -121,6 +121,7 @@ func (p *Platform) verifyMessageSignature(body []byte, toURI string) error {
 		}
 	}
 	// Pre-0.2 raw SHA-256, only while signatures are not required.
+	// Signing keys are removed in place, so whitespace and key order survive.
 	// to is still checked: the routed agent first, then an empty to.
 	// The nonce is consumed below either way, so this cannot be replayed.
 	if err != nil && !p.signaturesRequired() {

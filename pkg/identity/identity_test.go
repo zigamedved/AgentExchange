@@ -176,6 +176,25 @@ func TestSignMessage_RejectsInvalidParamsJSON(t *testing.T) {
 	}
 }
 
+func TestVerifyMessage_RejectsDuplicateObjectKeys(t *testing.T) {
+	id := mustIdentity(t)
+	params := []byte(`{"message":{"role":"user","parts":[{"kind":"text","text":"hi"}]},"message":{"role":"agent","parts":[{"kind":"text","text":"other"}]}}`)
+	if _, _, _, err := id.SignMessage(testFrom, testTo, testMethod, params); err == nil {
+		t.Fatal("expected duplicate keys to fail signing")
+	}
+	sig, nonce, ts, err := id.SignMessage(testFrom, testTo, testMethod, []byte(`{"message":{"role":"user"}}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	pub := id.PublicKeyBase64()
+	if err := identity.VerifyMessage(pub, testFrom, testTo, testMethod, nonce, ts, params, sig); err == nil {
+		t.Fatal("canonical hash accepted duplicate keys")
+	}
+	if err := identity.VerifyRawMessage(pub, testFrom, testTo, testMethod, nonce, ts, params, sig); err == nil {
+		t.Fatal("raw hash accepted duplicate keys")
+	}
+}
+
 func TestSignMessage_EmptyParamsMatchEmptyObject(t *testing.T) {
 	id := mustIdentity(t)
 	sig, nonce, ts, err := id.SignMessage(testFrom, testTo, testMethod, nil)

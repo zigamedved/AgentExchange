@@ -85,7 +85,8 @@ func WithLogger(l *slog.Logger) Option {
 // is not in the registry, or whose sender has no public key. Signatures must
 // be bound to the target agent; a signature over an empty "to" is rejected.
 // The default is off. While it is off, an empty "to" and the pre-0.2 raw
-// payload hash are still accepted. Turning it on removes that fallback.
+// payload hash are still accepted. That hash keeps the original whitespace
+// and key order. Turning it on removes that fallback.
 // See SPEC §4.3.
 func WithRequireSignatures(enabled bool) Option {
 	return func(c *Config) {
