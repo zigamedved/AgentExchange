@@ -725,24 +725,116 @@ func TestPre02RawPayloadHash(t *testing.T) {
 		// encoding/json writes role before parts. Canonical order is parts then role.
 		// This is main's SignMessage: raw SHA-256 of SendMessageParams /
 		// NewTextMessage, empty "to". The canonical subtest above already
-		// billed once, so credits are 90 while this call is rejected.
+		// billed once, so credits are 90 before this call.
 		if !bytes.Contains(structJSON, []byte(`"role":"user","parts":`)) {
 			t.Fatalf("SendMessageParams JSON %s is not struct field order", structJSON)
 		}
-		sig := pre02Sign(t, e.sender, e.fromURI, "", method, "struct-nonce", ts, structJSON)
-		body := envelopeWithSigningMeta(t, method, structJSON, e.fromURI, "struct-nonce", sig, ts)
+		const nonce = "struct-nonce"
+		sig := pre02Sign(t, e.sender, e.fromURI, "", method, nonce, ts, structJSON)
+		body := structRawEnvelope(t, method, structParams, e.fromURI, nonce, sig, ts)
 		status, respBody, hits := e.route(t, e.targetID, body, false)
-		if status == http.StatusForbidden && hits == 0 &&
-			strings.Contains(respBody, "signature verification failed") && e.credits(t) == 90 {
-			t.Skip("pending compatibility decision: main-style SignMessage over json.Marshal(protocol.SendMessageParams{Message: protocol.NewTextMessage(...)}) with an empty \"to\" is rejected (HTTP 403 signature verification failed, not proxied, not billed). The platform hashes canonical JSON, so struct field order role-then-parts does not verify. Remove this skip once a legacy raw-SHA-256 fallback is accepted while require-signatures is off. If 0.2.0 is documented as a breaking change instead, drop the skip and expect HTTP 403.")
-		}
 		if status != http.StatusOK || hits != 1 {
 			t.Fatalf("status %d hits %d: %s\nsigned bytes: %s", status, hits, respBody, structJSON)
 		}
 		if got := e.credits(t); got != 80 {
 			t.Fatalf("credits %v, want 80", got)
 		}
+		status, respBody, hits = e.route(t, e.targetID, body, false)
+		if status != http.StatusForbidden || hits != 0 || !strings.Contains(respBody, "nonce already used") {
+			t.Fatalf("replay status %d hits %d: %s", status, hits, respBody)
+		}
+		if got := e.credits(t); got != 80 {
+			t.Fatalf("replay billed again, credits %v", got)
+		}
 	})
+
+	t.Run("SendMessageParams struct raw hash rejected when required", func(t *testing.T) {
+		required := setupSigEnv(t, platform.WithRequireSignatures(true))
+		emptySig := pre02Sign(t, required.sender, required.fromURI, "", method, "req-empty", ts, structJSON)
+		body := structRawEnvelope(t, method, structParams, required.fromURI, "req-empty", emptySig, ts)
+		status, respBody, hits := required.route(t, required.targetID, body, false)
+		if status != http.StatusForbidden || hits != 0 || !strings.Contains(respBody, "signature verification failed") {
+			t.Fatalf("empty to status %d hits %d: %s", status, hits, respBody)
+		}
+		boundSig := pre02Sign(t, required.sender, required.fromURI, required.toURI, method, "req-bound", ts, structJSON)
+		body = structRawEnvelope(t, method, structParams, required.fromURI, "req-bound", boundSig, ts)
+		status, respBody, hits = required.route(t, required.targetID, body, false)
+		if status != http.StatusForbidden || hits != 0 || !strings.Contains(respBody, "signature verification failed") {
+			t.Fatalf("bound raw hash status %d hits %d: %s", status, hits, respBody)
+		}
+		if got := required.credits(t); got != 100 {
+			t.Fatalf("required mode billed a raw signature, credits %v", got)
+		}
+	})
+
+	t.Run("tampered payload fails both hashes", func(t *testing.T) {
+		const nonce = "tamper-nonce"
+		sig := pre02Sign(t, e.sender, e.fromURI, "", method, nonce, ts, structJSON)
+		body := structRawEnvelope(t, method, structParams, e.fromURI, nonce, sig, ts)
+		tampered := bytes.Replace(body, []byte(`"text":"hi"`), []byte(`"text":"yo"`), 1)
+		if bytes.Equal(tampered, body) {
+			t.Fatal("payload was not tampered")
+		}
+		var wire struct {
+			Params json.RawMessage `json:"params"`
+		}
+		if err := json.Unmarshal(tampered, &wire); err != nil {
+			t.Fatal(err)
+		}
+		pub := e.sender.PublicKeyBase64()
+		if err := identity.VerifyMessage(pub, e.fromURI, "", method, nonce, ts, wire.Params, sig); err == nil {
+			t.Fatal("canonical hash accepted a tampered payload")
+		}
+		if err := identity.VerifyRawMessage(pub, e.fromURI, "", method, nonce, ts, wire.Params, sig); err == nil {
+			t.Fatal("raw hash accepted a tampered payload")
+		}
+		status, respBody, hits := e.route(t, e.targetID, tampered, false)
+		if status != http.StatusForbidden || hits != 0 || !strings.Contains(respBody, "signature verification failed") {
+			t.Fatalf("status %d hits %d: %s", status, hits, respBody)
+		}
+		if got := e.credits(t); got != 80 {
+			t.Fatalf("tampered call was billed, credits %v", got)
+		}
+	})
+
+	t.Run("raw hash still checks the target", func(t *testing.T) {
+		const nonce = "bound-nonce"
+		sig := pre02Sign(t, e.sender, e.fromURI, e.toURI, method, nonce, ts, structJSON)
+		body := structRawEnvelope(t, method, structParams, e.fromURI, nonce, sig, ts)
+		status, respBody, hits := e.route(t, e.otherID, body, false)
+		if status != http.StatusForbidden || hits != 0 || !strings.Contains(respBody, "signature verification failed") {
+			t.Fatalf("forward status %d hits %d: %s", status, hits, respBody)
+		}
+		if got := e.credits(t); got != 80 {
+			t.Fatalf("forward billed, credits %v", got)
+		}
+		status, respBody, hits = e.route(t, e.targetID, body, false)
+		if status != http.StatusOK || hits != 1 {
+			t.Fatalf("target status %d hits %d: %s", status, hits, respBody)
+		}
+		status, respBody, hits = e.route(t, e.targetID, body, false)
+		if status != http.StatusForbidden || hits != 0 || !strings.Contains(respBody, "nonce already used") {
+			t.Fatalf("replay status %d hits %d: %s", status, hits, respBody)
+		}
+	})
+}
+
+// structRawEnvelope embeds signing metadata with encoding/json struct order,
+// which is how a typed client sends SendMessageParams after signing the
+// marshal from before those keys existed.
+func structRawEnvelope(t *testing.T, method string, params protocol.SendMessageParams, from, nonce, sig string, ts int64) []byte {
+	t.Helper()
+	params.Message.Metadata = protocol.Metadata{
+		identity.MetaFrom:      from,
+		identity.MetaNonce:     nonce,
+		identity.MetaSignature: sig,
+		identity.MetaTimestamp: ts,
+	}
+	raw, err := json.Marshal(params)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return rpcEnvelope(t, method, raw)
 }
 
 func TestNonceCacheFullDoesNotBill(t *testing.T) {

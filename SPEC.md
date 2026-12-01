@@ -164,17 +164,11 @@ A verifier that accepts the signature MUST also:
 2. Reject a `(x-ax-from, x-ax-nonce)` pair that was already accepted and has not expired. The reference platform remembers pairs for the freshness window (`WithNonceCache`). A rejected replay is not metered or billed. The default cache is process memory and not crash-safe: a restart forgets it, and the same signed call can be accepted again inside the freshness window (default 5 minutes). Single-use across restarts requires a `NonceCache` that persists. The default cache drops expired entries on use and caps live entries (`DefaultNonceCacheLimit`); when it is still full the call is rejected instead of forgetting a nonce.
 3. Check the signature against the routed target's agent URI as `to`.
 
-**Payload hash.** 0.2 hashes canonical JSON with the signing-metadata keys removed. Before 0.2, `SignMessage` hashed the raw params bytes. The code today has no fallback to that raw hash.
+**Payload hash.** New signatures use canonical JSON with the signing-metadata keys removed. Before 0.2, `SignMessage` hashed the raw params bytes from before those keys were attached, leaving every other key in its original order.
 
-A pre-0.2 signature verifies only when the bytes that were hashed are already that canonical payload. In particular:
+While require-signatures is off, the reference platform accepts either hash. The raw-hash fallback still checks `to`: it must be the routed agent URI, or empty. An empty `to` is the pre-0.2 shape and is not bound to one agent. The fallback still rejects a reused nonce, so the signature cannot be replayed or billed twice. Turning require-signatures on removes the fallback. Only the canonical hash is accepted, and an empty `to` is rejected.
 
-- `json.Marshal` of a `SendMessageParams` / `NewTextMessage` struct is not canonical (`role` is emitted before `parts`). A signature over those raw bytes, including one with an empty `to`, is rejected with HTTP 403.
-- Pretty-printed JSON is rejected for the same reason.
-- Compact JSON that is already canonical still verifies. An empty `to` is accepted in that case while require-signatures is off.
-
-0.1's platform hashed the raw params from the request body, including `x-ax-sig`, and always used an empty `to`. Many signed calls already failed that check. Clients that sign with the 0.2 canonical payload (`SignMessage`, `AttachSignature`, or `Client.WithSigner`) verify.
-
-TODO: compatibility with the pre-0.2 raw SHA-256 payload hash is pending a decision. The open choices are a legacy raw-hash fallback while require-signatures is off, or documenting 0.2.0 as a breaking change for existing signed clients. This section describes the code today, not that decision.
+`json.Marshal` of a `SendMessageParams` / `NewTextMessage` struct writes `role` before `parts`. A signature over those bytes with an empty `to` verifies while the fallback is on. A signature whose `to` names a different agent does not verify, for either hash. A tampered payload matches neither hash. Clients that sign with the 0.2 canonical payload (`SignMessage`, `AttachSignature`, or `Client.WithSigner`) verify in both modes.
 
 **Require-signatures mode** (`WithRequireSignatures`, also `WithSignatureVerification`) is off by default. Turning it on additionally:
 
@@ -186,7 +180,8 @@ When the mode is off:
 
 - Unsigned calls are allowed.
 - A 0.2 signature bound to the target agent is verified (freshness, nonce, and `to`).
-- An empty `to` is accepted only for a signature whose payload hash matches the 0.2 canonical payload. It is not bound to one agent. The nonce check still applies in this process.
+- An empty `to` is accepted for a canonical payload or for the pre-0.2 raw payload. It is not bound to one agent. The nonce check still stops that signature being billed twice.
+- A non-empty `to` must be the routed agent, for both the canonical hash and the raw-hash fallback.
 - If the sender is not registered or has no public key, the platform logs and allows the call. A stale timestamp is still rejected.
 
 The reference SDK signs with `Client.WithSigner(identity, fromURI, toURI)`, using the same target URI the platform verifies.
@@ -401,6 +396,4 @@ AX follows semver. Field additions within a major version are non-breaking. Unkn
 
 The protocol version is declared in the AX-Version HTTP header: `AX-Version: 0.2`.
 
-0.2.0 makes signed calls checkable. The payload hash is canonical JSON with signing metadata removed. A signature over the raw params bytes hashed before 0.2 — including `json.Marshal` of a typed message struct with an empty `to` — does not verify with the code today, even when require-signatures is off. Unsigned calls are unchanged while that mode is off. `to` is the target agent URI, timestamps must be fresh, and a nonce works once in a single process. Require-signatures mode is opt-in. It additionally rejects unsigned calls, unknown senders, and an empty `to`. The default nonce cache does not survive a restart; a persistent `NonceCache` is required for a single-use billing guarantee across restarts. See §4.3.
-
-TODO: compatibility with the pre-0.2 raw SHA-256 payload hash is pending a decision (a legacy fallback while require-signatures is off, or an explicit breaking-change note for existing signed clients).
+0.2.0 makes signed calls checkable. The payload hash for new signatures is canonical JSON with signing metadata removed. While require-signatures is off, a pre-0.2 raw SHA-256 of the params bytes is still accepted, including `json.Marshal` of a typed message struct with an empty `to`. That fallback still checks `to` and the nonce. It is removed when require-signatures is on: only the canonical hash is accepted, and an empty `to` is rejected. Unsigned calls are unchanged while that mode is off. Timestamps must be fresh, and a nonce works once in a single process. The default nonce cache does not survive a restart; a persistent `NonceCache` is required for a single-use billing guarantee across restarts. See §4.3.

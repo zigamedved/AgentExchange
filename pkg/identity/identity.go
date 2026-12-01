@@ -83,8 +83,8 @@ type SigningInput struct {
 // signature in params.message.metadata afterwards.
 //
 // This hash changed in protocol 0.2. Earlier signatures hashed the raw params
-// bytes. With the code today those verify only when the raw bytes are already
-// canonical. Whether to accept the raw hash is pending a decision. See SPEC §4.3.
+// bytes. The platform still accepts that hash while require-signatures is off.
+// See SPEC §4.3.
 func (id *Identity) SignMessage(from, to, method string, paramsJSON []byte) (sig, nonce string, ts int64, err error) {
 	nonce = uuid.New().String()
 	ts = time.Now().UnixMilli()
@@ -140,17 +140,33 @@ func (id *Identity) AttachSignatureAt(from, to, method, nonce string, ts int64, 
 
 // VerifyMessage verifies a signature produced by SignMessage or SignMessageAt.
 func VerifyMessage(pubKeyB64, from, to, method, nonce string, ts int64, paramsJSON []byte, sigB64 string) error {
+	payload, err := payloadHex(paramsJSON)
+	if err != nil {
+		return err
+	}
+	return verifyPayload(pubKeyB64, from, to, method, nonce, ts, payload, sigB64)
+}
+
+// VerifyRawMessage verifies a pre-0.2 signature. The payload hash is the
+// SHA-256 of paramsJSON after the signing-metadata keys are removed, with
+// every other key left in its original order. That is the hash SignMessage
+// computed before protocol 0.2, over the params bytes from before those
+// keys were attached.
+func VerifyRawMessage(pubKeyB64, from, to, method, nonce string, ts int64, paramsJSON []byte, sigB64 string) error {
+	payload, err := rawPayloadHex(paramsJSON)
+	if err != nil {
+		return err
+	}
+	return verifyPayload(pubKeyB64, from, to, method, nonce, ts, payload, sigB64)
+}
+
+func verifyPayload(pubKeyB64, from, to, method, nonce string, ts int64, payload, sigB64 string) error {
 	pubBytes, err := base64.URLEncoding.DecodeString(pubKeyB64)
 	if err != nil {
 		return fmt.Errorf("decode public key: %w", err)
 	}
 	if len(pubBytes) != ed25519.PublicKeySize {
 		return fmt.Errorf("invalid public key length %d", len(pubBytes))
-	}
-
-	payload, err := payloadHex(paramsJSON)
-	if err != nil {
-		return err
 	}
 
 	input := SigningInput{
@@ -236,6 +252,198 @@ func payloadHex(paramsJSON []byte) (string, error) {
 	}
 	sum := sha256.Sum256(canonical)
 	return fmt.Sprintf("%x", sum), nil
+}
+
+// rawPayloadHex is the pre-0.2 payload hash: SHA-256 of the params with
+// signing metadata removed and the remaining keys in their original order.
+func rawPayloadHex(paramsJSON []byte) (string, error) {
+	raw, err := legacyRawParams(paramsJSON)
+	if err != nil {
+		return "", err
+	}
+	sum := sha256.Sum256(raw)
+	return fmt.Sprintf("%x", sum), nil
+}
+
+// legacyRawParams drops signing metadata without sorting keys, so the result
+// matches json.Marshal of a typed value from before those keys were attached.
+func legacyRawParams(paramsJSON []byte) ([]byte, error) {
+	if len(bytes.TrimSpace(paramsJSON)) == 0 {
+		return append([]byte(nil), paramsJSON...), nil
+	}
+	dec := json.NewDecoder(bytes.NewReader(paramsJSON))
+	dec.UseNumber()
+	v, err := parseOrdered(dec)
+	if err != nil {
+		return nil, fmt.Errorf("params json: %w", err)
+	}
+	stripOrderedSigningMetadata(v)
+	return encodeOrdered(v)
+}
+
+type orderedObject struct {
+	keys []string
+	vals []any
+}
+
+func parseOrdered(dec *json.Decoder) (any, error) {
+	tok, err := dec.Token()
+	if err != nil {
+		return nil, err
+	}
+	switch t := tok.(type) {
+	case json.Delim:
+		switch t {
+		case '{':
+			obj := &orderedObject{}
+			for dec.More() {
+				keyTok, err := dec.Token()
+				if err != nil {
+					return nil, err
+				}
+				key, ok := keyTok.(string)
+				if !ok {
+					return nil, fmt.Errorf("object key")
+				}
+				val, err := parseOrdered(dec)
+				if err != nil {
+					return nil, err
+				}
+				obj.keys = append(obj.keys, key)
+				obj.vals = append(obj.vals, val)
+			}
+			if _, err := dec.Token(); err != nil {
+				return nil, err
+			}
+			return obj, nil
+		case '[':
+			var arr []any
+			for dec.More() {
+				el, err := parseOrdered(dec)
+				if err != nil {
+					return nil, err
+				}
+				arr = append(arr, el)
+			}
+			if _, err := dec.Token(); err != nil {
+				return nil, err
+			}
+			return arr, nil
+		default:
+			return nil, fmt.Errorf("unexpected delimiter")
+		}
+	default:
+		return tok, nil
+	}
+}
+
+func stripOrderedSigningMetadata(v any) {
+	root, ok := v.(*orderedObject)
+	if !ok {
+		return
+	}
+	msgIdx := root.index("message")
+	if msgIdx < 0 {
+		return
+	}
+	msg, ok := root.vals[msgIdx].(*orderedObject)
+	if !ok {
+		return
+	}
+	metaIdx := msg.index("metadata")
+	if metaIdx >= 0 {
+		if meta, ok := msg.vals[metaIdx].(*orderedObject); ok {
+			meta.deleteKeys(MetaSignature, MetaFrom, MetaNonce, MetaTimestamp)
+			if len(meta.keys) == 0 {
+				msg.deleteAt(metaIdx)
+			}
+		}
+	}
+	if len(msg.keys) == 0 {
+		root.deleteAt(msgIdx)
+	}
+}
+
+func (o *orderedObject) index(key string) int {
+	for i, k := range o.keys {
+		if k == key {
+			return i
+		}
+	}
+	return -1
+}
+
+func (o *orderedObject) deleteKeys(drop ...string) {
+	skip := make(map[string]struct{}, len(drop))
+	for _, k := range drop {
+		skip[k] = struct{}{}
+	}
+	keys := make([]string, 0, len(o.keys))
+	vals := make([]any, 0, len(o.vals))
+	for i, k := range o.keys {
+		if _, ok := skip[k]; ok {
+			continue
+		}
+		keys = append(keys, k)
+		vals = append(vals, o.vals[i])
+	}
+	o.keys = keys
+	o.vals = vals
+}
+
+func (o *orderedObject) deleteAt(i int) {
+	o.keys = append(o.keys[:i], o.keys[i+1:]...)
+	o.vals = append(o.vals[:i], o.vals[i+1:]...)
+}
+
+func encodeOrdered(v any) ([]byte, error) {
+	var buf bytes.Buffer
+	if err := writeOrdered(&buf, v); err != nil {
+		return nil, err
+	}
+	return buf.Bytes(), nil
+}
+
+func writeOrdered(buf *bytes.Buffer, v any) error {
+	switch n := v.(type) {
+	case *orderedObject:
+		buf.WriteByte('{')
+		for i, k := range n.keys {
+			kb, err := json.Marshal(k)
+			if err != nil {
+				return err
+			}
+			buf.Write(kb)
+			buf.WriteByte(':')
+			if err := writeOrdered(buf, n.vals[i]); err != nil {
+				return err
+			}
+			if i < len(n.keys)-1 {
+				buf.WriteByte(',')
+			}
+		}
+		buf.WriteByte('}')
+		return nil
+	case []any:
+		buf.WriteByte('[')
+		for i, el := range n {
+			if err := writeOrdered(buf, el); err != nil {
+				return err
+			}
+			if i < len(n)-1 {
+				buf.WriteByte(',')
+			}
+		}
+		buf.WriteByte(']')
+		return nil
+	default:
+		b, err := json.Marshal(n)
+		if err != nil {
+			return err
+		}
+		buf.Write(b)
+		return nil
+	}
 }
 
 // canonicalPayload returns canonical JSON for the signed payload.

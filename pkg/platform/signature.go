@@ -38,18 +38,11 @@ func (p *Platform) clock() time.Time {
 // toURI is the agent the call was routed to. A signature bound to a different
 // agent does not verify.
 //
-// The payload hash is canonical JSON. A pre-0.2 signature over raw params
-// bytes verifies only when those bytes are already canonical. An empty "to"
-// is accepted in that case while require-signatures is off, and rejected
-// when it is on.
-//
-// TODO(compat): accepting the raw SHA-256 payload hash while
-// require-signatures is off, or documenting the rejection as a 0.2.0
-// break, is pending a decision. A legacy fallback, if chosen, goes
-// immediately before the "signature verification failed" return below,
-// only when !p.signaturesRequired() and both VerifyMessage calls have
-// failed. identity.VerifyMessage cannot be that check: it always hashes
-// canonical JSON.
+// The payload hash for new signatures is canonical JSON. While
+// require-signatures is off, a pre-0.2 raw SHA-256 of the params bytes is
+// also accepted (identity.VerifyRawMessage). That fallback still checks to
+// (the routed agent, or empty) and still consumes the nonce. Require-signatures
+// mode does not use it.
 //
 // Unsigned calls are allowed unless require-signatures is on. A present
 // signature is always checked for freshness, and a signature that verifies
@@ -118,17 +111,30 @@ func (p *Platform) verifyMessageSignature(body []byte, toURI string) error {
 		return fmt.Errorf("signature verification failed for %s: %w", fromURI, err)
 	}
 
-	legacy := false
+	legacyTo := false
+	legacyPayload := false
 	err := identity.VerifyMessage(pubKey, fromURI, toURI, rpc.Method, nonce, ts, fullRPC.Params, sigB64)
 	if err != nil && !p.signaturesRequired() && toURI != "" {
 		if legacyErr := identity.VerifyMessage(pubKey, fromURI, "", rpc.Method, nonce, ts, fullRPC.Params, sigB64); legacyErr == nil {
 			err = nil
-			legacy = true
+			legacyTo = true
 		}
 	}
-	// TODO(compat): legacy raw-SHA-256 fallback would go here, before this
-	// return, when !p.signaturesRequired() && err != nil. See the comment
-	// on verifyMessageSignature. Not implemented; the decision is pending.
+	// Pre-0.2 raw SHA-256, only while signatures are not required.
+	// to is still checked: the routed agent first, then an empty to.
+	// The nonce is consumed below either way, so this cannot be replayed.
+	if err != nil && !p.signaturesRequired() {
+		if rawErr := identity.VerifyRawMessage(pubKey, fromURI, toURI, rpc.Method, nonce, ts, fullRPC.Params, sigB64); rawErr == nil {
+			err = nil
+			legacyPayload = true
+		} else if toURI != "" {
+			if rawErr := identity.VerifyRawMessage(pubKey, fromURI, "", rpc.Method, nonce, ts, fullRPC.Params, sigB64); rawErr == nil {
+				err = nil
+				legacyTo = true
+				legacyPayload = true
+			}
+		}
+	}
 	if err != nil {
 		return fmt.Errorf("signature verification failed for %s: %w", fromURI, err)
 	}
@@ -143,7 +149,7 @@ func (p *Platform) verifyMessageSignature(body []byte, toURI string) error {
 		}
 	}
 
-	p.logger.Info("signature verified", "from", fromURI, "to", toURI, "legacy_to", legacy)
+	p.logger.Info("signature verified", "from", fromURI, "to", toURI, "legacy_to", legacyTo, "legacy_payload", legacyPayload)
 	return nil
 }
 

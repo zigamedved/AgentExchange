@@ -240,9 +240,7 @@ client := axhttp.NewClient(routeURL, apiKey).
     WithSigner(id, "agent://org-a/sender", "agent://org-b/writer")
 ```
 
-`WithRequireSignatures` is off by default, so unsigned calls keep working. The payload hash is canonical JSON. A signature over the raw bytes `SignMessage` used to hash does not verify with the code today, even with an empty target. That includes `json.Marshal` of a `protocol.SendMessageParams` struct (`role` is emitted before `parts`; the canonical payload sorts keys, so `parts` comes first) and pretty-printed JSON. Compact JSON that is already canonical still verifies. `WithSigner` and `AttachSignature` produce the canonical hash.
-
-TODO: compatibility with that raw SHA-256 payload hash is pending a decision. The open choices are a legacy fallback while require-signatures is off, or documenting 0.2.0 as a breaking change for existing signed clients. The paragraph above describes the code today.
+`WithRequireSignatures` is off by default, so unsigned calls keep working. New signatures use the canonical payload hash (`WithSigner`, `AttachSignature`). While require-signatures is off, the platform also accepts a pre-0.2 signature: SHA-256 of the params bytes with the signing-metadata keys removed and the other keys left in their original order. That is the hash `SignMessage` computed before 0.2, including `json.Marshal` of `protocol.SendMessageParams` / `NewTextMessage` with an empty `to`. The fallback still requires `to` to be the routed agent or empty, and it still consumes the nonce, so the call cannot be replayed. An empty `to` is not bound to one agent. Turning require-signatures on removes the fallback: only the canonical hash is accepted, and an empty `to` is rejected.
 
 The default nonce cache is in-memory and not crash-safe. A process restart forgets used nonces, so the same signed call can be billed again inside the freshness window (default 5 minutes). Pass `WithNonceCache` with a durable store when single-use is a billing guarantee. The in-memory map drops expired entries and rejects a new pair once it holds `DefaultNonceCacheLimit` live entries. See [SPEC.md](SPEC.md) §4.3.
 
