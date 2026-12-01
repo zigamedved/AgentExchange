@@ -1,6 +1,6 @@
 # AgentExchange (AX) — Protocol Extensions
 
-**Version:** 0.1.0
+**Version:** 0.2.0
 **Status:** Draft
 **Compatibility:** A2A Protocol v1.0.0 native
 
@@ -130,7 +130,7 @@ AX uses JSON-RPC 2.0 over HTTP, identical to A2A.
 
 ### 4.3 Message Signing
 
-When `x-ax-pubkey` is present in the Agent Card, the sender SHOULD sign outgoing messages.
+When `x-ax-pubkey` is present in the Agent Card, the sender SHOULD sign outgoing messages. A platform MAY run in require-signatures mode and reject anything else (see below). That mode is off by default.
 
 **Signing input** (canonical JSON, keys sorted, no whitespace):
 
@@ -145,9 +145,48 @@ sign( utf8( canonical_json({
 }) ) )
 ```
 
-The resulting Ed25519 signature is base64url-encoded and placed in `metadata["x-ax-sig"]`.
+`to` is the target agent URI, `agent://{organization}/{agent-name}`, where `organization` is the platform org id and `agent-name` is the registered name. A signature bound to one agent does not verify when the call is routed to another.
 
-Receivers SHOULD verify signatures when the sender's public key is available via the registry.
+The payload is the SHA-256 hex of the **canonical** JSON params (keys sorted at every level, no whitespace). Before hashing, these signing-metadata keys are removed from `params.message.metadata`, because they are attached after the signature is computed:
+
+- `x-ax-sig`
+- `x-ax-from`
+- `x-ax-nonce`
+- `x-ax-ts`
+
+If `metadata` or `message` is empty once those keys are removed, it is omitted from the hash. Other metadata keys stay in the hash. Key order and insignificant whitespace do not change the payload.
+
+The resulting Ed25519 signature is base64url-encoded (padded) and placed in `metadata["x-ax-sig"]`, alongside `x-ax-from`, `x-ax-nonce`, and `x-ax-ts` (Unix milliseconds).
+
+A verifier that accepts the signature MUST also:
+
+1. Reject `x-ax-ts` outside a short freshness window. The reference platform default is 5 minutes either side of its clock (`WithSignatureFreshness`).
+2. Reject a `(x-ax-from, x-ax-nonce)` pair that was already accepted and has not expired. The reference platform remembers pairs for the freshness window (`WithNonceCache`). A rejected replay is not metered or billed. The default cache is process memory and not crash-safe: a restart forgets it, and the same signed call can be accepted again inside the freshness window (default 5 minutes). Single-use across restarts requires a `NonceCache` that persists. The default cache drops expired entries on use and caps live entries (`DefaultNonceCacheLimit`); when it is still full the call is rejected instead of forgetting a nonce.
+3. Check the signature against the routed target's agent URI as `to`.
+
+**Payload hash.** New signatures use canonical JSON with the signing-metadata keys removed. Before 0.2, `SignMessage` hashed the raw params bytes from before those keys were attached.
+
+While require-signatures is off, the reference platform accepts either hash. The raw-hash fallback removes `x-ax-sig`, `x-ax-from`, `x-ax-nonce`, and `x-ax-ts` in place. Every other byte stays as it was, including whitespace, key order, and escaped strings. Compact `json.Marshal` and pretty-printed JSON both verify, as long as the signing keys were inserted without rewriting the rest of the params. The fallback still checks `to`: it must be the routed agent URI, or empty. An empty `to` is the pre-0.2 shape and is not bound to one agent. The fallback still rejects a reused nonce, so the signature cannot be replayed or billed twice. Turning require-signatures on removes the fallback. Only the canonical hash is accepted, and an empty `to` is rejected.
+
+`json.Marshal` of a `SendMessageParams` / `NewTextMessage` struct writes `role` before `parts`. A signature over those bytes with an empty `to` verifies while the fallback is on. A pretty-printed params object does too, when the signature covers the pretty bytes and the signing metadata is spliced in without reformatting them. A duplicate object key is rejected on both hashes, so a second `message` cannot verify under last-key-wins. A signature whose `to` names a different agent does not verify, for either hash. A tampered payload matches neither hash. Clients that sign with the 0.2 canonical payload (`SignMessage`, `AttachSignature`, or `Client.WithSigner`) verify in both modes.
+
+**Require-signatures mode** (`WithRequireSignatures`, also `WithSignatureVerification`) is off by default. Turning it on additionally:
+
+- Rejects routed calls with no `x-ax-sig`.
+- Rejects a sender that is not in the registry, or that has no `x-ax-pubkey`, instead of only logging it.
+- Rejects a signature whose `to` is empty.
+
+When the mode is off:
+
+- Unsigned calls are allowed.
+- A 0.2 signature bound to the target agent is verified (freshness, nonce, and `to`).
+- An empty `to` is accepted for a canonical payload or for the pre-0.2 raw payload. It is not bound to one agent. The nonce check still stops that signature being billed twice.
+- A non-empty `to` must be the routed agent, for both the canonical hash and the raw-hash fallback.
+- If the sender is not registered or has no public key, the platform logs and allows the call. A stale timestamp is still rejected.
+
+The reference SDK signs with `Client.WithSigner(identity, fromURI, toURI)`, using the same target URI the platform verifies.
+
+The platform returns HTTP 403 and `{"error":"..."}` when a check fails, before it debits credits or proxies the call.
 
 ---
 
@@ -289,10 +328,11 @@ Content-Type: application/json
 The platform:
 1. Authenticates the caller
 2. Resolves `agent_id` to an endpoint URL
-3. Proxies the JSON-RPC call to the target agent
-4. Records the call in the metering log
-5. Broadcasts the call event to the dashboard SSE stream
-6. Returns the agent's response
+3. Checks `x-ax-sig` when present: freshness window, one-time nonce, and a signature bound to this agent. Require-signatures mode (off by default) also rejects unsigned calls, unknown senders, and senders with no public key. A failed check returns HTTP 403 and is not metered.
+4. Proxies the JSON-RPC call to the target agent
+5. Records the call in the metering log and debits credits
+6. Broadcasts the call event to the dashboard SSE stream
+7. Returns the agent's response
 
 #### Stream a Call
 ```
@@ -354,4 +394,6 @@ The platform resolves these URIs to HTTP endpoint URLs via the registry. Within 
 
 AX follows semver. Field additions within a major version are non-breaking. Unknown fields MUST be ignored by receivers (forward compatibility). The `"version"` field in Agent Cards declares the agent's implementation version, not the protocol version.
 
-The protocol version is declared in the AX-Version HTTP header: `AX-Version: 0.1`.
+The protocol version is declared in the AX-Version HTTP header: `AX-Version: 0.2`.
+
+0.2.0 makes signed calls checkable. The payload hash for new signatures is canonical JSON with signing metadata removed. While require-signatures is off, a pre-0.2 raw SHA-256 of the params bytes is still accepted. The signing keys are removed in place, so the original whitespace and key order still match, including compact `json.Marshal` of a typed message struct and pretty-printed JSON, with an empty `to`. That fallback still checks `to` and the nonce. It is removed when require-signatures is on: only the canonical hash is accepted, and an empty `to` is rejected. Unsigned calls are unchanged while that mode is off. Timestamps must be fresh, and a nonce works once in a single process. The default nonce cache does not survive a restart; a persistent `NonceCache` is required for a single-use billing guarantee across restarts. See §4.3.

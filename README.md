@@ -167,7 +167,7 @@ Agent A ──→ AX Platform ──→ Agent B
             ├── Routing (proxy calls between orgs)
             ├── Metering (per-call, per-org spend)
             ├── Credits (deduct on cross-org calls)
-            ├── Signatures (Ed25519 verification)
+            ├── Signatures (Ed25519, freshness, one-time nonce, target binding)
             ├── Quotes (price negotiation)
             └── Dashboard (real-time SSE)
 ```
@@ -217,8 +217,32 @@ examples/
 | `WithDefaultCredits(n)` | Credits given to new orgs | `100` |
 | `WithOnCall(hook)` | Callback after each routed call | `nil` |
 | `WithInviteStore(s)` | Invite store for invite-gated mode | `nil` |
-| `WithSignatureVerification(b)` | Enforce Ed25519 signatures | `false` |
+| `WithRequireSignatures(b)` | Reject unsigned calls, unknown senders, and signatures not bound to the target agent | `false` |
+| `WithSignatureVerification(b)` | Same switch as `WithRequireSignatures`. Previously stored and ignored | `false` |
+| `WithSignatureFreshness(d)` | How far `x-ax-ts` may drift from now. Nonces are remembered for the same duration | `5m` |
+| `WithNonceCache(c)` | Replay cache for `(from, nonce)` pairs. Default is in-memory and is lost on restart | in-memory |
 | `WithLogger(l)` | Custom slog logger | `slog.Default()` |
+
+### Message signatures
+
+A signed call carries `x-ax-sig`, `x-ax-from`, `x-ax-nonce`, and `x-ax-ts` on `params.message.metadata`. The signature covers the target agent URI (`agent://{org-id}/{name}`). A signature made for one agent does not verify when the call is routed to another. The platform rejects a timestamp outside the freshness window and, once a signature verifies, a nonce it has already accepted. Both checks happen before it debits credits.
+
+Unsigned calls are still allowed unless require-signatures is on:
+
+```go
+import axhttp "github.com/zigamedved/agent-exchange/pkg/transport/http"
+
+p := platform.New(
+    platform.WithRequireSignatures(true),
+)
+
+client := axhttp.NewClient(routeURL, apiKey).
+    WithSigner(id, "agent://org-a/sender", "agent://org-b/writer")
+```
+
+`WithRequireSignatures` is off by default, so unsigned calls keep working. New signatures use the canonical payload hash (`WithSigner`, `AttachSignature`). While require-signatures is off, the platform also accepts a pre-0.2 signature: SHA-256 of the params bytes with the signing-metadata keys removed in place. Whitespace and key order of the remaining JSON are unchanged, so both compact `json.Marshal` of `protocol.SendMessageParams` / `NewTextMessage` and pretty-printed params verify, including with an empty `to`. The fallback still requires `to` to be the routed agent or empty, and it still consumes the nonce, so the call cannot be replayed. An empty `to` is not bound to one agent. A duplicate object key is rejected. Turning require-signatures on removes the fallback: only the canonical hash is accepted, and an empty `to` is rejected.
+
+The default nonce cache is in-memory and not crash-safe. A process restart forgets used nonces, so the same signed call can be billed again inside the freshness window (default 5 minutes). Pass `WithNonceCache` with a durable store when single-use is a billing guarantee. The in-memory map drops expired entries and rejects a new pair once it holds `DefaultNonceCacheLimit` live entries. See [SPEC.md](SPEC.md) §4.3.
 
 ### Interfaces
 
