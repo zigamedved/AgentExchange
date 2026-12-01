@@ -83,7 +83,8 @@ type SigningInput struct {
 // signature in params.message.metadata afterwards.
 //
 // This hash changed in protocol 0.2. Earlier signatures hashed the raw params
-// bytes. Those verify only when the raw bytes are already canonical.
+// bytes. With the code today those verify only when the raw bytes are already
+// canonical. Whether to accept the raw hash is pending a decision. See SPEC §4.3.
 func (id *Identity) SignMessage(from, to, method string, paramsJSON []byte) (sig, nonce string, ts int64, err error) {
 	nonce = uuid.New().String()
 	ts = time.Now().UnixMilli()

@@ -84,9 +84,10 @@ func WithLogger(l *slog.Logger) Option {
 // WithRequireSignatures rejects routed calls that are unsigned, whose sender
 // is not in the registry, or whose sender has no public key. Signatures must
 // be bound to the target agent; a signature over an empty "to" is rejected.
-// The default is off, because those rules change the protocol for existing
-// clients. The 0.2 payload hash is a separate break and applies either way:
-// a pre-0.2 signature over raw, non-canonical params does not verify. See SPEC §4.3.
+// The default is off. Unsigned calls are allowed, and an empty "to" verifies
+// only when the payload hash is already canonical JSON. A pre-0.2 signature
+// over raw, non-canonical params does not verify. Accepting that hash is
+// pending a decision. See SPEC §4.3.
 func WithRequireSignatures(enabled bool) Option {
 	return func(c *Config) {
 		c.RequireSignatures = enabled

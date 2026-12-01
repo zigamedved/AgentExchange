@@ -240,9 +240,11 @@ client := axhttp.NewClient(routeURL, apiKey).
     WithSigner(id, "agent://org-a/sender", "agent://org-b/writer")
 ```
 
-`WithRequireSignatures` is off by default, so unsigned calls keep working. Signed calls are a 0.2.0 break either way: the payload hash is canonical JSON, not the raw bytes `SignMessage` used to hash. A signature over `json.Marshal` of a `protocol.SendMessageParams` struct does not verify, even with an empty target. Sign with `WithSigner` or `AttachSignature`.
+`WithRequireSignatures` is off by default, so unsigned calls keep working. The payload hash is canonical JSON. A signature over the raw bytes `SignMessage` used to hash does not verify with the code today, even with an empty target. That includes `json.Marshal` of a `protocol.SendMessageParams` struct (`role` is emitted before `parts`; the canonical payload sorts keys, so `parts` comes first) and pretty-printed JSON. Compact JSON that is already canonical still verifies. `WithSigner` and `AttachSignature` produce the canonical hash.
 
-The default nonce cache is in-memory. A process restart forgets used nonces, so a signed call can be billed again until its timestamp leaves the freshness window. Pass `WithNonceCache` with a durable store when single-use is a billing guarantee. See [SPEC.md](SPEC.md) §4.3.
+TODO: compatibility with that raw SHA-256 payload hash is pending a decision. The open choices are a legacy fallback while require-signatures is off, or documenting 0.2.0 as a breaking change for existing signed clients. The paragraph above describes the code today.
+
+The default nonce cache is in-memory and not crash-safe. A process restart forgets used nonces, so the same signed call can be billed again inside the freshness window (default 5 minutes). Pass `WithNonceCache` with a durable store when single-use is a billing guarantee. The in-memory map drops expired entries and rejects a new pair once it holds `DefaultNonceCacheLimit` live entries. See [SPEC.md](SPEC.md) §4.3.
 
 ### Interfaces
 

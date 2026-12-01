@@ -38,10 +38,18 @@ func (p *Platform) clock() time.Time {
 // toURI is the agent the call was routed to. A signature bound to a different
 // agent does not verify.
 //
-// The payload hash is the 0.2 canonical form. A pre-0.2 signature over raw
-// params bytes verifies only when those bytes are already canonical. An empty
-// "to" is accepted in that case while require-signatures is off, and rejected
-// when it is on. There is no fallback to the raw SHA-256 used before 0.2.
+// The payload hash is canonical JSON. A pre-0.2 signature over raw params
+// bytes verifies only when those bytes are already canonical. An empty "to"
+// is accepted in that case while require-signatures is off, and rejected
+// when it is on.
+//
+// TODO(compat): accepting the raw SHA-256 payload hash while
+// require-signatures is off, or documenting the rejection as a 0.2.0
+// break, is pending a decision. A legacy fallback, if chosen, goes
+// immediately before the "signature verification failed" return below,
+// only when !p.signaturesRequired() and both VerifyMessage calls have
+// failed. identity.VerifyMessage cannot be that check: it always hashes
+// canonical JSON.
 //
 // Unsigned calls are allowed unless require-signatures is on. A present
 // signature is always checked for freshness, and a signature that verifies
@@ -118,6 +126,9 @@ func (p *Platform) verifyMessageSignature(body []byte, toURI string) error {
 			legacy = true
 		}
 	}
+	// TODO(compat): legacy raw-SHA-256 fallback would go here, before this
+	// return, when !p.signaturesRequired() && err != nil. See the comment
+	// on verifyMessageSignature. Not implemented; the decision is pending.
 	if err != nil {
 		return fmt.Errorf("signature verification failed for %s: %w", fromURI, err)
 	}

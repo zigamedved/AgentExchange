@@ -60,6 +60,24 @@ func TestMemoryNonceCacheLimitRejectsNewPairs(t *testing.T) {
 	}
 }
 
+func TestMemoryNonceCacheLimitDropsExpiredFirst(t *testing.T) {
+	at := time.Unix(1_700_000_000, 0)
+	c := NewMemoryNonceCache()
+	c.now = func() time.Time { return at }
+	c.SetLimit(1)
+
+	if replay, err := c.Use("agent://org/a", "stale", time.Minute); err != nil || replay {
+		t.Fatalf("stale: replay=%v err=%v", replay, err)
+	}
+	at = at.Add(time.Minute)
+	if replay, err := c.Use("agent://org/a", "fresh", time.Minute); err != nil || replay {
+		t.Fatalf("an expired entry must free a slot: replay=%v err=%v", replay, err)
+	}
+	if replay, err := c.Use("agent://org/a", "fresh", time.Minute); err != nil || !replay {
+		t.Fatalf("fresh nonce: replay=%v err=%v", replay, err)
+	}
+}
+
 func TestMemoryNonceCacheConcurrent(t *testing.T) {
 	c := NewMemoryNonceCache()
 	var wins atomic.Int32

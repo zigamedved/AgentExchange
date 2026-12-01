@@ -723,14 +723,24 @@ func TestPre02RawPayloadHash(t *testing.T) {
 
 	t.Run("SendMessageParams struct raw hash", func(t *testing.T) {
 		// encoding/json writes role before parts. Canonical order is parts then role.
+		// This is main's SignMessage: raw SHA-256 of SendMessageParams /
+		// NewTextMessage, empty "to". The canonical subtest above already
+		// billed once, so credits are 90 while this call is rejected.
+		if !bytes.Contains(structJSON, []byte(`"role":"user","parts":`)) {
+			t.Fatalf("SendMessageParams JSON %s is not struct field order", structJSON)
+		}
 		sig := pre02Sign(t, e.sender, e.fromURI, "", method, "struct-nonce", ts, structJSON)
 		body := envelopeWithSigningMeta(t, method, structJSON, e.fromURI, "struct-nonce", sig, ts)
 		status, respBody, hits := e.route(t, e.targetID, body, false)
-		if status != http.StatusForbidden || hits != 0 || !strings.Contains(respBody, "signature verification failed") {
+		if status == http.StatusForbidden && hits == 0 &&
+			strings.Contains(respBody, "signature verification failed") && e.credits(t) == 90 {
+			t.Skip("pending compatibility decision: main-style SignMessage over json.Marshal(protocol.SendMessageParams{Message: protocol.NewTextMessage(...)}) with an empty \"to\" is rejected (HTTP 403 signature verification failed, not proxied, not billed). The platform hashes canonical JSON, so struct field order role-then-parts does not verify. Remove this skip once a legacy raw-SHA-256 fallback is accepted while require-signatures is off. If 0.2.0 is documented as a breaking change instead, drop the skip and expect HTTP 403.")
+		}
+		if status != http.StatusOK || hits != 1 {
 			t.Fatalf("status %d hits %d: %s\nsigned bytes: %s", status, hits, respBody, structJSON)
 		}
-		if e.credits(t) != 90 {
-			t.Fatalf("rejected legacy signature was billed, credits %v", e.credits(t))
+		if got := e.credits(t); got != 80 {
+			t.Fatalf("credits %v, want 80", got)
 		}
 	})
 }

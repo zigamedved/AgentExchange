@@ -34,9 +34,11 @@ type NonceCache interface {
 
 // MemoryNonceCache is the default in-memory NonceCache.
 //
-// Entries live only in this process. Creating a new cache, or restarting
-// the platform, accepts nonces the previous cache had already used.
-// SetLimit caps memory; the default is DefaultNonceCacheLimit.
+// It is not crash-safe. Entries live only in this process. Creating a new
+// cache, or restarting the platform, accepts nonces the previous cache had
+// already used, so a captured signed call can be accepted again inside the
+// freshness window (default 5 minutes). SetLimit caps memory; the default is
+// DefaultNonceCacheLimit. Use drops expired entries before applying that cap.
 type MemoryNonceCache struct {
 	mu    sync.Mutex
 	now   func() time.Time
