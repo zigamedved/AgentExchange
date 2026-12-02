@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/zigamedved/agent-exchange/pkg/identity"
 	"github.com/zigamedved/agent-exchange/pkg/protocol"
 )
 
@@ -19,6 +20,9 @@ type Client struct {
 	baseURL    string
 	httpClient *http.Client
 	apiKey     string
+	signer     *identity.Identity
+	fromURI    string
+	toURI      string
 }
 
 // NewClient creates a new agent client. apiKey is optional; provide it when
@@ -31,6 +35,18 @@ func NewClient(baseURL, apiKey string) *Client {
 			Timeout: 60 * time.Second,
 		},
 	}
+}
+
+// WithSigner returns a copy of the client that signs outbound RPC calls.
+// fromURI is the sender agent URI. toURI is the target agent URI
+// (agent://{org}/{name}) and is bound into the signature, matching the
+// platform's verification of a routed call.
+func (c *Client) WithSigner(id *identity.Identity, fromURI, toURI string) *Client {
+	next := *c
+	next.signer = id
+	next.fromURI = fromURI
+	next.toURI = toURI
+	return &next
 }
 
 // GetCard fetches the agent's Agent Card from /.well-known/a2a/agent-card.json.
@@ -101,6 +117,9 @@ func (c *Client) StreamMessage(ctx context.Context, params *protocol.SendMessage
 
 	req, err := protocol.NewRequest(uuid.New().String(), protocol.MethodSendStreamingMessage, params)
 	if err != nil {
+		return err
+	}
+	if err := c.signRequest(req); err != nil {
 		return err
 	}
 
@@ -175,6 +194,9 @@ func (c *Client) RequestQuote(ctx context.Context, params *protocol.QuoteRequest
 }
 
 func (c *Client) doRPC(ctx context.Context, req *protocol.Request) (*protocol.Response, error) {
+	if err := c.signRequest(req); err != nil {
+		return nil, err
+	}
 	body, err := json.Marshal(req)
 	if err != nil {
 		return nil, err
@@ -204,4 +226,20 @@ func (c *Client) addAuth(req *http.Request) {
 	if c.apiKey != "" {
 		req.Header.Set("Authorization", "Bearer "+c.apiKey)
 	}
+}
+
+// signRequest embeds a signature bound to c.toURI. Unsigned clients are unchanged.
+func (c *Client) signRequest(req *protocol.Request) error {
+	if c.signer == nil {
+		return nil
+	}
+	if c.fromURI == "" || c.toURI == "" {
+		return fmt.Errorf("signer requires from and to agent URIs")
+	}
+	signed, err := c.signer.AttachSignature(c.fromURI, c.toURI, req.Method, req.Params)
+	if err != nil {
+		return err
+	}
+	req.Params = signed
+	return nil
 }
