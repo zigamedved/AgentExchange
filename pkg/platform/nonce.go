@@ -22,9 +22,10 @@ const DefaultNonceCacheLimit = 65536
 //
 // The default implementation is process-local. A restart forgets every pair,
 // so the same signed call can be accepted again until its timestamp leaves
-// the freshness window. That is not a single-use billing guarantee. A
-// deployment that needs one should pass WithNonceCache with an implementation
-// that persists across process restarts.
+// the freshness window. That is not a single-use billing guarantee.
+// SQLiteNonceCache persists pairs in a SQLite file across restarts.
+// Processes share it only when they open that same file. A deployment can
+// also pass WithNonceCache with its own implementation.
 type NonceCache interface {
 	// Use records (from, nonce) for ttl. replay is true when that pair is
 	// already recorded and has not expired. A non-nil error means the pair
