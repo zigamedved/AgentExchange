@@ -2,6 +2,8 @@ package platform
 
 import (
 	"fmt"
+	"os"
+	"os/exec"
 	"path/filepath"
 	"sync"
 	"sync/atomic"
@@ -216,7 +218,17 @@ func TestSQLiteNonceCacheOpenRejectsEmptyPath(t *testing.T) {
 	}
 }
 
+func TestSQLiteNonceCacheRejectsQueryPath(t *testing.T) {
+	_, err := NewSQLiteNonceCache(filepath.Join(t.TempDir(), "nonces.db?_journal_mode=DELETE"))
+	if err == nil {
+		t.Fatal("a path with a query must fail before it can override the cache DSN")
+	}
+}
+
 func TestSQLiteNonceCacheSharesDatabaseFile(t *testing.T) {
+	// Sequential open only. This checks that used_nonces does not replace
+	// auth or registry tables. Those stores do not set a busy timeout, so
+	// concurrent nonce writes on their file can fail their writes.
 	path := filepath.Join(t.TempDir(), "shared.db")
 
 	auth, err := NewSQLiteAuth(path, 10)
@@ -299,6 +311,57 @@ func TestSQLiteNonceCacheSharesDatabaseFile(t *testing.T) {
 	if n != 1 {
 		t.Fatalf("used_nonces rows = %d, want 1", n)
 	}
+}
+
+func TestSQLiteNonceCacheConcurrentFirstOpen(t *testing.T) {
+	if path := os.Getenv("AX_NONCE_CHILD"); path != "" {
+		c, err := NewSQLiteNonceCache(path)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "open: %v\n", err)
+			os.Exit(1)
+		}
+		if err := c.Close(); err != nil {
+			fmt.Fprintf(os.Stderr, "close: %v\n", err)
+			os.Exit(1)
+		}
+		os.Exit(0)
+	}
+
+	// Several processes creating one new file at once. A single try can miss
+	// the lock; the reviewer saw failures on about half of two-process trials.
+	for trial := 0; trial < 5; trial++ {
+		path := filepath.Join(t.TempDir(), fmt.Sprintf("fresh-%d.db", trial))
+		if err := openNonceCacheProcesses(t, path, 4); err != nil {
+			t.Fatalf("trial %d: %v", trial, err)
+		}
+	}
+}
+
+func openNonceCacheProcesses(t *testing.T, path string, n int) error {
+	t.Helper()
+	errCh := make(chan error, n)
+	var wg sync.WaitGroup
+	start := make(chan struct{})
+	for i := 0; i < n; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			<-start
+			cmd := exec.Command(os.Args[0], "-test.run=^TestSQLiteNonceCacheConcurrentFirstOpen$", "-test.count=1")
+			cmd.Env = append(os.Environ(), "AX_NONCE_CHILD="+path)
+			out, err := cmd.CombinedOutput()
+			if err != nil {
+				errCh <- fmt.Errorf("%w: %s", err, out)
+			}
+		}()
+	}
+	close(start)
+	wg.Wait()
+	close(errCh)
+	for err := range errCh {
+		return err
+	}
+	return nil
 }
 
 func assertOneWinner(t *testing.T, use func() (bool, error), n int) {

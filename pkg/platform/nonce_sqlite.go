@@ -3,11 +3,12 @@ package platform
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"fmt"
 	"strings"
 	"time"
 
-	_ "modernc.org/sqlite"
+	"modernc.org/sqlite"
 )
 
 // sqliteNonceBusyTimeout is how long a nonce writer waits for another
@@ -32,20 +33,27 @@ const sqliteNonceBusyTimeout = 5 * time.Second
 //
 // sender and nonce are separate columns, so pairs that would collide if
 // joined into one string stay distinct. The used_nonces table is created when
-// missing. Other tables in the file are left alone, so the file may also hold
-// the auth or registry store. Close releases the connection. The caller owns
-// the cache and must Close it.
+// missing. Other tables in the file are left alone. Give the cache its own
+// file: the auth and registry stores do not wait on a locked database, so a
+// nonce write on their file can make their writes fail. Close releases the
+// connection. The caller owns the cache and must Close it.
 type SQLiteNonceCache struct {
 	db  *sql.DB
 	now func() time.Time
 }
 
 // NewSQLiteNonceCache opens path and creates used_nonces if it is missing.
-// path is a filesystem path. An empty path is rejected. ":memory:" does not
-// survive a process restart.
+// path is a filesystem path with no "?" query. An empty path is rejected.
+// A memory database (":memory:", "file::memory:", or mode=memory) does not
+// survive a process restart and is not shared across opens. Several processes
+// may create the same new file at once; the migration retries while the
+// database is locked.
 func NewSQLiteNonceCache(path string) (*SQLiteNonceCache, error) {
 	if strings.TrimSpace(path) == "" {
 		return nil, fmt.Errorf("sqlite nonce cache: path is required")
+	}
+	if strings.Contains(path, "?") {
+		return nil, fmt.Errorf("sqlite nonce cache: path must not contain a query")
 	}
 	db, err := sql.Open("sqlite", sqliteNonceDSN(path))
 	if err != nil {
@@ -69,13 +77,41 @@ func NewSQLiteNonceCache(path string) (*SQLiteNonceCache, error) {
 func sqliteNonceDSN(path string) string {
 	ms := sqliteNonceBusyTimeout / time.Millisecond
 	params := fmt.Sprintf("_busy_timeout=%d&_journal_mode=WAL&_txlock=immediate", ms)
-	if strings.Contains(path, "?") {
-		return path + "&" + params
-	}
 	return path + "?" + params
 }
 
+// errJournalModePending is returned when PRAGMA journal_mode=WAL could not
+// take the lock and left the file in another mode. SQLite reports that as a
+// successful pragma with the old mode, not as SQLITE_BUSY.
+var errJournalModePending = errors.New("sqlite nonce cache: journal_mode is not wal")
+
 func migrateNonceCache(db *sql.DB) error {
+	deadline := time.Now().Add(sqliteNonceBusyTimeout)
+	var err error
+	for {
+		err = migrateNonceCacheOnce(db)
+		if err == nil {
+			return nil
+		}
+		// Switching a new file to WAL takes an exclusive lock, and SQLite does
+		// not always run the busy handler for that step. Retry until the
+		// timeout, then return the error so the caller does not start without
+		// the cache.
+		if !time.Now().Before(deadline) || !migrateRetryable(err) {
+			return err
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+}
+
+func migrateNonceCacheOnce(db *sql.DB) error {
+	var mode string
+	if err := db.QueryRow(`PRAGMA journal_mode=WAL`).Scan(&mode); err != nil {
+		return fmt.Errorf("sqlite nonce cache: migrate: %w", err)
+	}
+	if !strings.EqualFold(mode, "wal") {
+		return errJournalModePending
+	}
 	_, err := db.Exec(`
 		CREATE TABLE IF NOT EXISTS used_nonces (
 			sender     TEXT    NOT NULL,
@@ -95,6 +131,21 @@ func migrateNonceCache(db *sql.DB) error {
 		return fmt.Errorf("sqlite nonce cache: migrate: %w", err)
 	}
 	return nil
+}
+
+func migrateRetryable(err error) bool {
+	if errors.Is(err, errJournalModePending) {
+		return true
+	}
+	var se *sqlite.Error
+	if errors.As(err, &se) {
+		switch se.Code() & 0xff {
+		case 5, 6: // SQLITE_BUSY, SQLITE_LOCKED, including extended codes
+			return true
+		}
+	}
+	msg := err.Error()
+	return strings.Contains(msg, "SQLITE_BUSY") || strings.Contains(msg, "SQLITE_LOCKED")
 }
 
 // Use records (from, nonce) until ttl has elapsed.
