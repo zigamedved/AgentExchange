@@ -1,6 +1,7 @@
 package platform
 
 import (
+	"context"
 	"fmt"
 	"os"
 	"os/exec"
@@ -11,6 +12,7 @@ import (
 	"time"
 
 	"github.com/zigamedved/agent-exchange/pkg/registry"
+	"modernc.org/sqlite"
 )
 
 func openTestNonceCache(t *testing.T, path string) *SQLiteNonceCache {
@@ -215,6 +217,109 @@ func TestSQLiteNonceCacheOpenRejectsEmptyPath(t *testing.T) {
 	}
 	if _, err := NewSQLiteNonceCache("   "); err == nil {
 		t.Fatal("blank path must fail")
+	}
+}
+
+func TestSQLiteNonceCacheFileMode(t *testing.T) {
+	dir := t.TempDir()
+	fresh := filepath.Join(dir, "fresh.db")
+	c := openTestNonceCache(t, fresh)
+	if replay, err := c.Use("agent://org/a", "n1", time.Minute); err != nil || replay {
+		t.Fatalf("use: replay=%v err=%v", replay, err)
+	}
+	for _, name := range []string{fresh, fresh + "-wal", fresh + "-shm"} {
+		info, err := os.Stat(name)
+		if err != nil {
+			if os.IsNotExist(err) {
+				continue
+			}
+			t.Fatal(err)
+		}
+		if got := info.Mode().Perm(); got != 0o600 {
+			t.Fatalf("%s mode = %o, want 600", name, got)
+		}
+	}
+
+	existing := filepath.Join(dir, "existing.db")
+	if err := os.WriteFile(existing, nil, 0o640); err != nil {
+		t.Fatal(err)
+	}
+	kept := openTestNonceCache(t, existing)
+	if replay, err := kept.Use("agent://org/a", "n1", time.Minute); err != nil || replay {
+		t.Fatalf("existing file: replay=%v err=%v", replay, err)
+	}
+	info, err := os.Stat(existing)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := info.Mode().Perm(); got != 0o640 {
+		t.Fatalf("existing file mode = %o, want 640", got)
+	}
+}
+
+func TestSQLiteNonceCacheInsertError(t *testing.T) {
+	c := openTestNonceCache(t, filepath.Join(t.TempDir(), "nonces.db"))
+	_, err := c.db.Exec(`
+		CREATE TRIGGER used_nonces_no_insert
+		BEFORE INSERT ON used_nonces
+		BEGIN
+			SELECT RAISE(FAIL, 'insert blocked');
+		END
+	`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	replay, err := c.Use("agent://org/a", "n1", time.Minute)
+	if err == nil || replay {
+		t.Fatalf("insert failure must be an error, not an acceptance: replay=%v err=%v", replay, err)
+	}
+	var n int
+	if err := c.db.QueryRow(`SELECT COUNT(*) FROM used_nonces`).Scan(&n); err != nil {
+		t.Fatal(err)
+	}
+	if n != 0 {
+		t.Fatalf("failed insert stored %d rows", n)
+	}
+}
+
+func TestSQLiteNonceCacheCommitError(t *testing.T) {
+	c := openTestNonceCache(t, filepath.Join(t.TempDir(), "nonces.db"))
+	sqlConn, err := c.db.Conn(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	err = sqlConn.Raw(func(driverConn any) error {
+		reg, ok := driverConn.(sqlite.AuthorizerRegisterer)
+		if !ok {
+			return fmt.Errorf("driver connection has no authorizer")
+		}
+		return reg.RegisterAuthorizer(func(action sqlite.AuthorizerActionCode, arg1, _, _, _ string) sqlite.AuthorizerReturnCode {
+			if action == sqlite.AuthTransaction && arg1 == "COMMIT" {
+				return sqlite.AuthorizerDeny
+			}
+			return sqlite.AuthorizerOK
+		})
+	})
+	if err != nil {
+		sqlConn.Close()
+		t.Fatal(err)
+	}
+	// The authorizer stays on this connection. Return it before Use so the
+	// single pooled connection is free.
+	if err := sqlConn.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	replay, err := c.Use("agent://org/a", "n1", time.Minute)
+	if err == nil || replay {
+		t.Fatalf("commit failure must be an error, not an acceptance: replay=%v err=%v", replay, err)
+	}
+	var n int
+	if err := c.db.QueryRow(`SELECT COUNT(*) FROM used_nonces`).Scan(&n); err != nil {
+		t.Fatal(err)
+	}
+	if n != 0 {
+		t.Fatalf("failed commit stored %d rows", n)
 	}
 }
 

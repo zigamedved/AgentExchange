@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"os"
 	"strings"
 	"time"
 
@@ -43,11 +44,13 @@ type SQLiteNonceCache struct {
 }
 
 // NewSQLiteNonceCache opens path and creates used_nonces if it is missing.
-// path is a filesystem path with no "?" query. An empty path is rejected.
-// A memory database (":memory:", "file::memory:", or mode=memory) does not
-// survive a process restart and is not shared across opens. Several processes
-// may create the same new file at once; the migration retries while the
-// database is locked.
+// path is a filesystem path with no "?" query, so a local name cannot be read
+// as SQLite URI parameters. An empty path is rejected. A memory database
+// (":memory:", "file::memory:", or mode=memory) does not survive a process
+// restart and is not shared across opens. Several processes may create the
+// same new file at once; the migration retries while the database is locked.
+// A file this call creates is mode 0600, including its WAL files. A file that
+// already exists keeps its mode.
 func NewSQLiteNonceCache(path string) (*SQLiteNonceCache, error) {
 	if strings.TrimSpace(path) == "" {
 		return nil, fmt.Errorf("sqlite nonce cache: path is required")
@@ -55,20 +58,55 @@ func NewSQLiteNonceCache(path string) (*SQLiteNonceCache, error) {
 	if strings.Contains(path, "?") {
 		return nil, fmt.Errorf("sqlite nonce cache: path must not contain a query")
 	}
+	created := false
+	if _, err := os.Stat(path); err != nil {
+		if !os.IsNotExist(err) {
+			return nil, fmt.Errorf("sqlite nonce cache: %w", err)
+		}
+		created = true
+	}
 	db, err := sql.Open("sqlite", sqliteNonceDSN(path))
 	if err != nil {
 		return nil, fmt.Errorf("sqlite nonce cache: open: %w", err)
 	}
 	// One connection in this process. Other processes, and a second cache
 	// opened on the same file, have their own connections. BEGIN IMMEDIATE
-	// and busy_timeout serialize those writers.
+	// and busy_timeout serialize those writers. The DSN sets busy_timeout
+	// before the first statement; migration sets it again before WAL.
 	db.SetMaxOpenConns(1)
 	db.SetMaxIdleConns(1)
 	if err := migrateNonceCache(db); err != nil {
 		db.Close()
 		return nil, err
 	}
+	if created {
+		if err := chmodNonceFiles(path); err != nil {
+			db.Close()
+			return nil, err
+		}
+	}
 	return &SQLiteNonceCache{db: db}, nil
+}
+
+// chmodNonceFiles restricts a database this process just created. Existing
+// files are left alone. WAL sidecars are included when SQLite has created them.
+func chmodNonceFiles(path string) error {
+	for _, name := range []string{path, path + "-wal", path + "-shm"} {
+		info, err := os.Stat(name)
+		if err != nil {
+			if os.IsNotExist(err) {
+				continue
+			}
+			return fmt.Errorf("sqlite nonce cache: permissions: %w", err)
+		}
+		if !info.Mode().IsRegular() {
+			continue
+		}
+		if err := os.Chmod(name, 0o600); err != nil {
+			return fmt.Errorf("sqlite nonce cache: permissions: %w", err)
+		}
+	}
+	return nil
 }
 
 // sqliteNonceDSN sets the busy timeout, WAL, and immediate transactions on
@@ -105,6 +143,14 @@ func migrateNonceCache(db *sql.DB) error {
 }
 
 func migrateNonceCacheOnce(db *sql.DB) error {
+	// First statement on the connection. The DSN sets the same timeout at
+	// open; repeating it here covers a connection that was handed out before
+	// a later retry, and it runs before the WAL switch and CREATE TABLE.
+	if _, err := db.Exec(fmt.Sprintf(
+		`PRAGMA busy_timeout=%d`, sqliteNonceBusyTimeout/time.Millisecond,
+	)); err != nil {
+		return fmt.Errorf("sqlite nonce cache: migrate: %w", err)
+	}
 	var mode string
 	if err := db.QueryRow(`PRAGMA journal_mode=WAL`).Scan(&mode); err != nil {
 		return fmt.Errorf("sqlite nonce cache: migrate: %w", err)

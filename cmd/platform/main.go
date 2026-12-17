@@ -29,23 +29,14 @@ func main() {
 	slog.SetDefault(slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: logLevel})))
 
 	// Create platform with demo configuration. AX_NONCE_DB is optional.
-	// Unset, the server keeps the in-memory nonce cache.
-	opts := []platform.Option{
-		platform.WithRegistration(platform.RegistrationOpen),
-		platform.WithDefaultCredits(1000),
-	}
+	// Unset, the server keeps the in-memory nonce cache. When it is set, the
+	// path should be a file of its own, not the auth or registry database.
 	noncePath := os.Getenv("AX_NONCE_DB")
-	var nonceCache *platform.SQLiteNonceCache
-	if noncePath != "" {
-		cache, err := platform.NewSQLiteNonceCache(noncePath)
-		if err != nil {
-			slog.Error("open nonce cache", "path", noncePath, "err", err)
-			os.Exit(1)
-		}
-		nonceCache = cache
-		opts = append(opts, platform.WithNonceCache(cache))
+	p, nonceCache, err := preparePlatform(noncePath)
+	if err != nil {
+		slog.Error("open nonce cache", "path", noncePath, "err", err)
+		os.Exit(1)
 	}
-	p := platform.New(opts...)
 
 	// Seed demo organizations
 	if auth, ok := p.Auth().(*platform.MemoryAuth); ok {
@@ -85,4 +76,25 @@ func main() {
 		slog.Error("platform server error", "err", err)
 		os.Exit(1)
 	}
+}
+
+// preparePlatform builds the demo platform. An empty noncePath keeps the
+// in-memory nonce cache. Any other path opens SQLiteNonceCache on that file
+// and installs it with WithNonceCache. The path should not be an auth or
+// registry database: those stores do not set a busy timeout.
+func preparePlatform(noncePath string) (*platform.Platform, *platform.SQLiteNonceCache, error) {
+	opts := []platform.Option{
+		platform.WithRegistration(platform.RegistrationOpen),
+		platform.WithDefaultCredits(1000),
+	}
+	var nonceCache *platform.SQLiteNonceCache
+	if noncePath != "" {
+		cache, err := platform.NewSQLiteNonceCache(noncePath)
+		if err != nil {
+			return nil, nil, err
+		}
+		nonceCache = cache
+		opts = append(opts, platform.WithNonceCache(cache))
+	}
+	return platform.New(opts...), nonceCache, nil
 }
