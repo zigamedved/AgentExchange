@@ -222,7 +222,7 @@ examples/
 | `WithRequireSignatures(b)` | Reject unsigned calls, unknown senders, and signatures not bound to the target agent | `false` |
 | `WithSignatureVerification(b)` | Same switch as `WithRequireSignatures`. Previously stored and ignored | `false` |
 | `WithSignatureFreshness(d)` | How far `x-ax-ts` may drift from now. Nonces are remembered for the same duration | `5m` |
-| `WithNonceCache(c)` | Replay cache for `(from, nonce)` pairs. Default is in-memory and is lost on restart | in-memory |
+| `WithNonceCache(c)` | Replay cache for `(from, nonce)` pairs. Default is in-memory and is lost on restart. `SQLiteNonceCache` keeps pairs in a SQLite file | in-memory |
 | `WithLogger(l)` | Custom slog logger | `slog.Default()` |
 
 ### Message signatures
@@ -244,7 +244,25 @@ client := axhttp.NewClient(routeURL, apiKey).
 
 `WithRequireSignatures` is off by default, so unsigned calls keep working. New signatures use the canonical payload hash (`WithSigner`, `AttachSignature`). While require-signatures is off, the platform also accepts a pre-0.2 signature: SHA-256 of the params bytes with the signing-metadata keys removed in place. Whitespace and key order of the remaining JSON are unchanged, so both compact `json.Marshal` of `protocol.SendMessageParams` / `NewTextMessage` and pretty-printed params verify, including with an empty `to`. The fallback still requires `to` to be the routed agent or empty, and it still consumes the nonce, so the call cannot be replayed. An empty `to` is not bound to one agent. A duplicate object key is rejected. Turning require-signatures on removes the fallback: only the canonical hash is accepted, and an empty `to` is rejected.
 
-The default nonce cache is in-memory and not crash-safe. A process restart forgets used nonces, so the same signed call can be billed again inside the freshness window (default 5 minutes). Pass `WithNonceCache` with a durable store when single-use is a billing guarantee. The in-memory map drops expired entries and rejects a new pair once it holds `DefaultNonceCacheLimit` live entries. See [SPEC.md](SPEC.md) §4.3.
+The default nonce cache is in-memory and not crash-safe. A process restart forgets used nonces, so the same signed call can be billed again inside the freshness window (default 5 minutes). The in-memory map drops expired entries and rejects a new pair once it holds `DefaultNonceCacheLimit` live entries.
+
+To keep a used pair spent across a restart, open `SQLiteNonceCache` and pass it to `WithNonceCache`:
+
+```go
+nonceCache, err := platform.NewSQLiteNonceCache("ax-nonces.db")
+if err != nil {
+    log.Fatal(err) // do not start without the cache; that would accept replays
+}
+defer nonceCache.Close()
+
+p := platform.New(
+    platform.WithNonceCache(nonceCache),
+)
+```
+
+`SQLiteNonceCache` writes each accepted `(from, nonce)` pair to a `used_nonces` table. A later process that opens the same file still treats that pair as used until it expires. That is the guarantee: it survives a process restart. It is shared only by processes that open that same database file. A different file, or a process left on the in-memory cache, has its own set of pairs and will accept a captured call again. The SQLite cache does not apply `DefaultNonceCacheLimit`. Rows stay until they expire, and an expired pair can be accepted again. If the database returns an error, the call is rejected and is not billed. The cache creates `used_nonces` when it is missing and does not modify other tables, so the file can also be the auth or registry database.
+
+`cmd/platform` opens this cache when `AX_NONCE_DB` is set to a file path. When that variable is unset, the demo server keeps the in-memory cache. See [SPEC.md](SPEC.md) §4.3.
 
 ### Interfaces
 

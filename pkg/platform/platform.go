@@ -111,8 +111,8 @@ func WithSignatureFreshness(d time.Duration) Option {
 
 // WithNonceCache sets the replay cache for (from, nonce) pairs.
 // The default is MemoryNonceCache, which forgets every pair when the process
-// restarts. Pass a durable implementation when a nonce must stay spent across
-// restarts.
+// restarts. Pass SQLiteNonceCache when a nonce must stay spent across
+// restarts. Processes share that cache only when they open the same file.
 func WithNonceCache(cache NonceCache) Option {
 	return func(c *Config) { c.NonceCache = cache }
 }

@@ -28,11 +28,24 @@ func main() {
 	}
 	slog.SetDefault(slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: logLevel})))
 
-	// Create platform with demo configuration
-	p := platform.New(
+	// Create platform with demo configuration. AX_NONCE_DB is optional.
+	// Unset, the server keeps the in-memory nonce cache.
+	opts := []platform.Option{
 		platform.WithRegistration(platform.RegistrationOpen),
 		platform.WithDefaultCredits(1000),
-	)
+	}
+	noncePath := os.Getenv("AX_NONCE_DB")
+	var nonceCache *platform.SQLiteNonceCache
+	if noncePath != "" {
+		cache, err := platform.NewSQLiteNonceCache(noncePath)
+		if err != nil {
+			slog.Error("open nonce cache", "path", noncePath, "err", err)
+			os.Exit(1)
+		}
+		nonceCache = cache
+		opts = append(opts, platform.WithNonceCache(cache))
+	}
+	p := platform.New(opts...)
 
 	// Seed demo organizations
 	if auth, ok := p.Auth().(*platform.MemoryAuth); ok {
@@ -51,6 +64,10 @@ func main() {
 	fmt.Printf("  Dashboard  >  http://localhost%s\n", addr)
 	fmt.Printf("  Registry   >  http://localhost%s/platform/v1/agents\n", addr)
 	fmt.Printf("  Register   >  POST http://localhost%s/platform/v1/orgs\n", addr)
+	if nonceCache != nil {
+		slog.Info("durable nonce cache", "path", noncePath)
+		fmt.Printf("  Nonce DB   >  %s\n", noncePath)
+	}
 	fmt.Printf("\n  Demo API keys (1000 credits each):\n")
 	fmt.Printf("    Company A (private) >  ax_companya_demo\n")
 	fmt.Printf("    Company B (public)  >  ax_companyb_demo\n")
@@ -62,6 +79,9 @@ func main() {
 	}
 
 	if err := srv.ListenAndServe(); err != nil {
+		if nonceCache != nil {
+			_ = nonceCache.Close()
+		}
 		slog.Error("platform server error", "err", err)
 		os.Exit(1)
 	}
