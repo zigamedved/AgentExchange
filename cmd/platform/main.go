@@ -28,11 +28,15 @@ func main() {
 	}
 	slog.SetDefault(slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: logLevel})))
 
-	// Create platform with demo configuration
-	p := platform.New(
-		platform.WithRegistration(platform.RegistrationOpen),
-		platform.WithDefaultCredits(1000),
-	)
+	// Create platform with demo configuration. AX_NONCE_DB is optional.
+	// Unset, the server keeps the in-memory nonce cache. When it is set, the
+	// path should be a file of its own, not the auth or registry database.
+	noncePath := os.Getenv("AX_NONCE_DB")
+	p, nonceCache, err := preparePlatform(noncePath)
+	if err != nil {
+		slog.Error("open nonce cache", "path", noncePath, "err", err)
+		os.Exit(1)
+	}
 
 	// Seed demo organizations
 	if auth, ok := p.Auth().(*platform.MemoryAuth); ok {
@@ -51,6 +55,10 @@ func main() {
 	fmt.Printf("  Dashboard  >  http://localhost%s\n", addr)
 	fmt.Printf("  Registry   >  http://localhost%s/platform/v1/agents\n", addr)
 	fmt.Printf("  Register   >  POST http://localhost%s/platform/v1/orgs\n", addr)
+	if nonceCache != nil {
+		slog.Info("durable nonce cache", "path", noncePath)
+		fmt.Printf("  Nonce DB   >  %s\n", noncePath)
+	}
 	fmt.Printf("\n  Demo API keys (1000 credits each):\n")
 	fmt.Printf("    Company A (private) >  ax_companya_demo\n")
 	fmt.Printf("    Company B (public)  >  ax_companyb_demo\n")
@@ -62,7 +70,31 @@ func main() {
 	}
 
 	if err := srv.ListenAndServe(); err != nil {
+		if nonceCache != nil {
+			_ = nonceCache.Close()
+		}
 		slog.Error("platform server error", "err", err)
 		os.Exit(1)
 	}
+}
+
+// preparePlatform builds the demo platform. An empty noncePath keeps the
+// in-memory nonce cache. Any other path opens SQLiteNonceCache on that file
+// and installs it with WithNonceCache. The path should not be an auth or
+// registry database: those stores do not set a busy timeout.
+func preparePlatform(noncePath string) (*platform.Platform, *platform.SQLiteNonceCache, error) {
+	opts := []platform.Option{
+		platform.WithRegistration(platform.RegistrationOpen),
+		platform.WithDefaultCredits(1000),
+	}
+	var nonceCache *platform.SQLiteNonceCache
+	if noncePath != "" {
+		cache, err := platform.NewSQLiteNonceCache(noncePath)
+		if err != nil {
+			return nil, nil, err
+		}
+		nonceCache = cache
+		opts = append(opts, platform.WithNonceCache(cache))
+	}
+	return platform.New(opts...), nonceCache, nil
 }

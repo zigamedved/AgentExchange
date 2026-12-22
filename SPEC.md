@@ -161,8 +161,24 @@ The resulting Ed25519 signature is base64url-encoded (padded) and placed in `met
 A verifier that accepts the signature MUST also:
 
 1. Reject `x-ax-ts` outside a short freshness window. The reference platform default is 5 minutes either side of its clock (`WithSignatureFreshness`).
-2. Reject a `(x-ax-from, x-ax-nonce)` pair that was already accepted and has not expired. The reference platform remembers pairs for the freshness window (`WithNonceCache`). A rejected replay is not metered or billed. The default cache is process memory and not crash-safe: a restart forgets it, and the same signed call can be accepted again inside the freshness window (default 5 minutes). Single-use across restarts requires a `NonceCache` that persists. The default cache drops expired entries on use and caps live entries (`DefaultNonceCacheLimit`); when it is still full the call is rejected instead of forgetting a nonce.
+2. Reject a `(x-ax-from, x-ax-nonce)` pair that was already accepted and has not expired. The reference platform remembers pairs for the freshness window (`WithNonceCache`). A rejected replay is not metered or billed. The default cache is process memory and not crash-safe: a restart forgets it, and the same signed call can be accepted again inside the freshness window (default 5 minutes). Single-use across restarts requires a `NonceCache` that persists. The reference implementation is `SQLiteNonceCache` (below). The default cache drops expired entries on use and caps live entries (`DefaultNonceCacheLimit`); when it is still full the call is rejected instead of forgetting a nonce.
 3. Check the signature against the routed target's agent URI as `to`.
+
+**Durable nonce cache.** `platform.New` keeps the in-memory cache unless the caller passes `WithNonceCache`. To keep a pair spent across a process restart, open a SQLite file and pass that cache:
+
+```go
+cache, err := platform.NewSQLiteNonceCache("ax-nonces.db")
+if err != nil {
+    log.Fatal(err) // do not start the platform without the cache
+}
+defer cache.Close()
+
+p := platform.New(
+    platform.WithNonceCache(cache),
+)
+```
+
+`SQLiteNonceCache` stores `(from, nonce)` in a `used_nonces` table. It survives a process restart when the new process opens the same file. It is shared only by processes that open that file. A second file, or a process that stays on the in-memory cache, does not see those pairs, so a captured call can be billed again inside the freshness window. The SQLite cache does not apply `DefaultNonceCacheLimit`. Expired rows are removed and that pair can be accepted again. A database error rejects the call and does not bill it. The table is created when missing, and other tables in the file are left alone. Use a separate file for the nonce cache. The auth and registry stores do not wait when the database is locked, so a nonce write on their file can make their writes fail. The reference `cmd/platform` server uses this cache when `AX_NONCE_DB` is set to a file path, and otherwise stays in memory.
 
 **Payload hash.** New signatures use canonical JSON with the signing-metadata keys removed. Before 0.2, `SignMessage` hashed the raw params bytes from before those keys were attached.
 
