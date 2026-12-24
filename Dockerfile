@@ -28,9 +28,11 @@ COPY --from=builder /build/bin/ ./bin/
 # Platform HTTP port
 EXPOSE 8080
 
-# Default: in-memory storage (stateless). For persistent storage, use the
-# enterprise or marketplace examples with a mounted volume and SQLite:
-#   docker run -v $(pwd)/data:/data -e AX_DB=/data/ax.db ...
+# Default: in-memory storage (stateless). The reference server stays
+# in-memory unless AX_DB is set. Then organizations, API keys, credits,
+# and the registry survive a restart. Demo orgs are seeded only when missing.
+# Keep AX_NONCE_DB on a separate file from AX_DB.
+#   docker run -v $(pwd)/data:/data -e AX_DB=/data/ax.db -e AX_NONCE_DB=/data/nonces.db ...
 ENV AX_PLATFORM_ADDR=:8080
 
 ENTRYPOINT ["./bin/ax-platform"]

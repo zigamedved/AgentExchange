@@ -19,37 +19,35 @@ import (
 
 func TestPreparePlatformNonceDBUnset(t *testing.T) {
 	t.Setenv("AX_NONCE_DB", "")
-	p, cache, err := preparePlatform(os.Getenv("AX_NONCE_DB"))
+	p, rt, err := preparePlatform(os.Getenv("AX_NONCE_DB"), "")
 	if err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(func() { _ = rt.Close() })
 	if p == nil {
 		t.Fatal("platform is nil")
 	}
-	if cache != nil {
-		cache.Close()
+	if rt.nonceCache != nil {
 		t.Fatal("unset AX_NONCE_DB must keep the in-memory cache")
 	}
 }
 
 func TestPreparePlatformNonceDBOpenError(t *testing.T) {
 	t.Setenv("AX_NONCE_DB", t.TempDir())
-	p, cache, err := preparePlatform(os.Getenv("AX_NONCE_DB"))
+	p, rt, err := preparePlatform(os.Getenv("AX_NONCE_DB"), "")
 	if err == nil {
-		if cache != nil {
-			cache.Close()
-		}
+		_ = rt.Close()
 		t.Fatal("a directory path must fail")
 	}
-	if p != nil || cache != nil {
+	if p != nil || rt != nil {
 		t.Fatal("a failed open must not return a platform")
 	}
 
 	missing := filepath.Join(t.TempDir(), "no-such-dir", "nonces.db")
-	if _, _, err := preparePlatform(missing); err == nil {
+	if _, _, err := preparePlatform(missing, ""); err == nil {
 		t.Fatal("a missing parent directory must fail")
 	}
-	if _, _, err := preparePlatform("   "); err == nil {
+	if _, _, err := preparePlatform("   ", ""); err == nil {
 		t.Fatal("a blank path must fail")
 	}
 }
@@ -57,14 +55,14 @@ func TestPreparePlatformNonceDBOpenError(t *testing.T) {
 func TestPreparePlatformNonceDBIsUsed(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "nonces.db")
 	t.Setenv("AX_NONCE_DB", path)
-	p, cache, err := preparePlatform(os.Getenv("AX_NONCE_DB"))
+	p, rt, err := preparePlatform(os.Getenv("AX_NONCE_DB"), "")
 	if err != nil {
 		t.Fatal(err)
 	}
-	if cache == nil {
+	if rt.nonceCache == nil {
 		t.Fatal("AX_NONCE_DB must open SQLiteNonceCache")
 	}
-	t.Cleanup(func() { cache.Close() })
+	t.Cleanup(func() { _ = rt.Close() })
 
 	mock := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
@@ -104,7 +102,7 @@ func TestPreparePlatformNonceDBIsUsed(t *testing.T) {
 	})
 
 	const nonce = "wired-nonce"
-	if replay, err := cache.Use(from, nonce, time.Minute); err != nil || replay {
+	if replay, err := rt.nonceCache.Use(from, nonce, time.Minute); err != nil || replay {
 		t.Fatalf("seed nonce: replay=%v err=%v", replay, err)
 	}
 	raw, err := json.Marshal(map[string]any{
@@ -138,6 +136,185 @@ func TestPreparePlatformNonceDBIsUsed(t *testing.T) {
 	}
 }
 
+func TestPreparePlatformAXDBUnset(t *testing.T) {
+	t.Setenv("AX_DB", "")
+	p, rt, err := preparePlatform("", os.Getenv("AX_DB"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = rt.Close() })
+	if p == nil {
+		t.Fatal("platform is nil")
+	}
+	if rt.auth != nil || rt.store != nil {
+		t.Fatal("unset AX_DB must keep in-memory auth and registry")
+	}
+	auth, ok := p.Auth().(*platform.MemoryAuth)
+	if !ok {
+		t.Fatalf("auth type %T, want *platform.MemoryAuth", p.Auth())
+	}
+	assertDemoOrgsSeeded(t, auth)
+
+	org, err := auth.Register("Ephemeral", platform.OrgPublic)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = rt.Close()
+
+	p2, rt2, err := preparePlatform("", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = rt2.Close() })
+	if p2.Auth().Authenticate(org.APIKey) != nil {
+		t.Fatal("in-memory auth must not survive a rebuild")
+	}
+	assertDemoOrgsSeeded(t, p2.Auth())
+}
+
+func TestPreparePlatformAXDBPersists(t *testing.T) {
+	dbPath := filepath.Join(t.TempDir(), "ax.db")
+	noncePath := filepath.Join(t.TempDir(), "nonces.db")
+	t.Setenv("AX_DB", dbPath)
+	t.Setenv("AX_NONCE_DB", noncePath)
+
+	p, rt, err := preparePlatform(noncePath, dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rt.auth == nil || rt.store == nil {
+		t.Fatal("AX_DB must open SQLite auth and registry")
+	}
+	if rt.nonceCache == nil {
+		t.Fatal("AX_NONCE_DB must still open its own cache")
+	}
+	if _, ok := p.Auth().(*platform.SQLiteAuth); !ok {
+		t.Fatalf("auth type %T, want *platform.SQLiteAuth", p.Auth())
+	}
+	assertDemoOrgsSeeded(t, p.Auth())
+
+	srv := httptest.NewServer(p.Handler())
+	registered := postJSON(t, srv.URL+"/platform/v1/orgs", "", map[string]string{
+		"name": "Persisted Org", "visibility": "public",
+	})
+	orgID := registered["id"].(string)
+	apiKey := registered["api_key"].(string)
+	if err := p.Auth().DeductCredits(apiKey, 250); err != nil {
+		t.Fatal(err)
+	}
+	if err := p.Auth().DeductCredits("ax_companya_demo", 100); err != nil {
+		t.Fatal(err)
+	}
+	agent := postJSON(t, srv.URL+"/platform/v1/agents", apiKey, registry.RegisterRequest{
+		Name:        "persisted-agent",
+		EndpointURL: "http://127.0.0.1:9",
+		TTLSeconds:  3600,
+		AgentCard:   protocol.AgentCard{Name: "persisted-agent"},
+	})
+	agentID := agent["agent_id"].(string)
+	srv.Close()
+	if err := rt.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	p2, rt2, err := preparePlatform(noncePath, dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = rt2.Close() })
+
+	got := p2.Auth().GetByID(orgID)
+	if got == nil {
+		t.Fatal("registered org missing after restart")
+	}
+	if got.APIKey != apiKey {
+		t.Fatalf("api key = %q, want %q", got.APIKey, apiKey)
+	}
+	if got.Credits != 750 {
+		t.Fatalf("credits = %v, want 750", got.Credits)
+	}
+	if p2.Auth().Authenticate(apiKey) == nil {
+		t.Fatal("registered org API key missing after restart")
+	}
+
+	demo := p2.Auth().GetByID("org-a")
+	if demo == nil {
+		t.Fatal("demo org missing after restart")
+	}
+	if demo.APIKey != "ax_companya_demo" {
+		t.Fatalf("demo api key = %q, want ax_companya_demo", demo.APIKey)
+	}
+	if demo.Credits != 900 {
+		t.Fatalf("demo credits = %v, want 900 (seed must not reset spent balance)", demo.Credits)
+	}
+
+	entry, found := rt2.store.Get(agentID)
+	if !found {
+		t.Fatal("registered agent missing after restart")
+	}
+	if entry.Name != "persisted-agent" || entry.Organization != orgID {
+		t.Fatalf("agent = %+v", entry)
+	}
+
+	srv2 := httptest.NewServer(p2.Handler())
+	t.Cleanup(srv2.Close)
+	me := getJSON(t, srv2.URL+"/platform/v1/orgs/me", apiKey)
+	if me["id"] != orgID {
+		t.Fatalf("orgs/me id = %v, want %s", me["id"], orgID)
+	}
+	if credits, _ := me["credits"].(float64); credits != 750 {
+		t.Fatalf("orgs/me credits = %v, want 750", me["credits"])
+	}
+	listed := getJSON(t, srv2.URL+"/platform/v1/agents/"+agentID, apiKey)
+	if listed["id"] != agentID {
+		t.Fatalf("agent id = %v, want %s", listed["id"], agentID)
+	}
+}
+
+func TestPreparePlatformAXDBOpenError(t *testing.T) {
+	t.Setenv("AX_DB", t.TempDir())
+	p, rt, err := preparePlatform("", os.Getenv("AX_DB"))
+	if err == nil {
+		_ = rt.Close()
+		t.Fatal("a directory path must fail")
+	}
+	if p != nil || rt != nil {
+		t.Fatal("a failed AX_DB open must not return a platform")
+	}
+
+	missing := filepath.Join(t.TempDir(), "no-such-dir", "ax.db")
+	p, rt, err = preparePlatform("", missing)
+	if err == nil {
+		_ = rt.Close()
+		t.Fatal("a missing parent directory must fail")
+	}
+	if p != nil || rt != nil {
+		t.Fatal("a failed AX_DB open must not return a platform")
+	}
+
+	p, rt, err = preparePlatform("", "   ")
+	if err == nil {
+		_ = rt.Close()
+		t.Fatal("a blank path must fail")
+	}
+	if p != nil || rt != nil {
+		t.Fatal("a failed AX_DB open must not return a platform")
+	}
+}
+
+func assertDemoOrgsSeeded(t *testing.T, auth platform.Auth) {
+	t.Helper()
+	for _, org := range demoOrgs {
+		got := auth.Authenticate(org.key)
+		if got == nil {
+			t.Fatalf("demo org %s not seeded", org.id)
+		}
+		if got.ID != org.id || got.Credits != org.credits {
+			t.Fatalf("demo org %s = %+v", org.id, got)
+		}
+	}
+}
+
 func postJSON(t *testing.T, url, apiKey string, body any) map[string]any {
 	t.Helper()
 	raw, err := json.Marshal(body)
@@ -151,6 +328,31 @@ func postJSON(t *testing.T, url, apiKey string, body any) map[string]any {
 	var out map[string]any
 	if err := json.Unmarshal([]byte(respBody), &out); err != nil {
 		t.Fatalf("POST %s: %v — %s", url, err, respBody)
+	}
+	return out
+}
+
+func getJSON(t *testing.T, url, apiKey string) map[string]any {
+	t.Helper()
+	req, err := http.NewRequest(http.MethodGet, url, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if apiKey != "" {
+		req.Header.Set("Authorization", "Bearer "+apiKey)
+	}
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	b, _ := io.ReadAll(resp.Body)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("GET %s: status %d — %s", url, resp.StatusCode, b)
+	}
+	var out map[string]any
+	if err := json.Unmarshal(b, &out); err != nil {
+		t.Fatalf("GET %s: %v — %s", url, err, b)
 	}
 	return out
 }
