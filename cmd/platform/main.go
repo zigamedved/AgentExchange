@@ -347,20 +347,74 @@ func sameDBFile(a, b string) (bool, error) {
 	return false, nil
 }
 
+const maxDBPathSymlinks = 255
+
 func canonicalDBPath(path string) (string, error) {
 	abs, err := filepath.Abs(path)
 	if err != nil {
 		return "", err
 	}
-	abs = filepath.Clean(abs)
-	if resolved, err := filepath.EvalSymlinks(abs); err == nil {
+	return resolveDBPath(filepath.Clean(abs), 0)
+}
+
+// resolveDBPath canonicalizes path even when the final file does not exist.
+// Dangling symlinks are followed with Readlink so a missing target still
+// compares equal to that target path.
+func resolveDBPath(path string, depth int) (string, error) {
+	if depth > maxDBPathSymlinks {
+		return "", fmt.Errorf("too many symlinks resolving %s", path)
+	}
+	path = filepath.Clean(path)
+	vol := filepath.VolumeName(path)
+	rest := strings.TrimPrefix(path[len(vol):], string(os.PathSeparator))
+	current := vol
+	if strings.HasPrefix(path[len(vol):], string(os.PathSeparator)) {
+		current += string(os.PathSeparator)
+	}
+	if rest == "" {
+		if resolved, err := filepath.EvalSymlinks(current); err == nil {
+			return resolved, nil
+		}
+		return current, nil
+	}
+
+	parts := strings.Split(rest, string(os.PathSeparator))
+	for i, part := range parts {
+		if part == "" || part == "." {
+			continue
+		}
+		next := filepath.Join(current, part)
+		info, err := os.Lstat(next)
+		if err != nil {
+			if os.IsNotExist(err) {
+				return filepath.Join(append([]string{current}, parts[i:]...)...), nil
+			}
+			return "", err
+		}
+		if info.Mode()&os.ModeSymlink != 0 {
+			target, err := os.Readlink(next)
+			if err != nil {
+				return "", err
+			}
+			if !filepath.IsAbs(target) {
+				target = filepath.Join(current, target)
+			}
+			resolved, err := resolveDBPath(target, depth+1)
+			if err != nil {
+				return "", err
+			}
+			remain := parts[i+1:]
+			if len(remain) == 0 {
+				return resolved, nil
+			}
+			return resolveDBPath(filepath.Join(append([]string{resolved}, remain...)...), depth+1)
+		}
+		current = next
+	}
+	if resolved, err := filepath.EvalSymlinks(current); err == nil {
 		return resolved, nil
 	}
-	dir, base := filepath.Split(abs)
-	if resolvedDir, err := filepath.EvalSymlinks(dir); err == nil {
-		return filepath.Join(resolvedDir, base), nil
-	}
-	return abs, nil
+	return filepath.Clean(current), nil
 }
 
 type demoOrg struct {

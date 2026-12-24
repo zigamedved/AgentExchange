@@ -442,6 +442,76 @@ func TestPreparePlatformRejectsSharedNonceAndDB(t *testing.T) {
 		nonce string
 	}{name: "missing file parent plus basename", db: filepath.Join(missingDir, "fresh.db"), nonce: filepath.Join(missingDir, ".", "fresh.db")})
 
+	hard := filepath.Join(dir, "ax-hard.db")
+	if err := os.Link(dbPath, hard); err != nil {
+		t.Fatal(err)
+	}
+	cases = append(cases, struct {
+		name  string
+		db    string
+		nonce string
+	}{name: "hard link", db: dbPath, nonce: hard})
+
+	danglingDir := t.TempDir()
+	realMissing := filepath.Join(danglingDir, "real.db")
+	dangling := filepath.Join(danglingDir, "link.db")
+	if err := os.Symlink(realMissing, dangling); err != nil {
+		t.Fatal(err)
+	}
+	cases = append(cases,
+		struct {
+			name  string
+			db    string
+			nonce string
+		}{name: "dangling symlink db / real nonce", db: dangling, nonce: realMissing},
+		struct {
+			name  string
+			db    string
+			nonce string
+		}{name: "dangling real db / symlink nonce", db: realMissing, nonce: dangling},
+	)
+
+	relDir := t.TempDir()
+	relLink := filepath.Join(relDir, "rel-link.db")
+	if err := os.Symlink("real.db", relLink); err != nil {
+		t.Fatal(err)
+	}
+	cases = append(cases,
+		struct {
+			name  string
+			db    string
+			nonce string
+		}{name: "relative dangling symlink", db: relLink, nonce: filepath.Join(relDir, "real.db")},
+		struct {
+			name  string
+			db    string
+			nonce string
+		}{name: "relative dangling target", db: filepath.Join(relDir, "real.db"), nonce: relLink},
+	)
+
+	chainDir := t.TempDir()
+	chainReal := filepath.Join(chainDir, "real.db")
+	chainMid := filepath.Join(chainDir, "mid.db")
+	chainLink := filepath.Join(chainDir, "link.db")
+	if err := os.Symlink(chainReal, chainMid); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(chainMid, chainLink); err != nil {
+		t.Fatal(err)
+	}
+	cases = append(cases,
+		struct {
+			name  string
+			db    string
+			nonce string
+		}{name: "dangling chain db / real nonce", db: chainLink, nonce: chainReal},
+		struct {
+			name  string
+			db    string
+			nonce string
+		}{name: "dangling chain real db / link nonce", db: chainReal, nonce: chainLink},
+	)
+
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			p, rt, err := preparePlatform(tc.nonce, tc.db)
@@ -560,6 +630,30 @@ func TestPreparePlatformAXDBCloseClosesStores(t *testing.T) {
 		EndpointURL:  "http://127.0.0.1:9",
 	}); err == nil || !strings.Contains(err.Error(), "sqlite store is closed") {
 		t.Fatalf("store close: %v", err)
+	}
+}
+
+func TestPreparePlatformAXDBCloseClosesSharedDBAndNonceCache(t *testing.T) {
+	dbPath := filepath.Join(t.TempDir(), "ax.db")
+	noncePath := filepath.Join(t.TempDir(), "nonces.db")
+	_, rt, err := preparePlatform(noncePath, dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := rt.db.Ping(); err != nil {
+		t.Fatal(err)
+	}
+	if replay, err := rt.nonceCache.Use("agent://org/a", "n1", time.Minute); err != nil || replay {
+		t.Fatalf("nonce before close: replay=%v err=%v", replay, err)
+	}
+	if err := rt.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := rt.db.Ping(); err == nil {
+		t.Fatal("shared AX_DB connection must be closed")
+	}
+	if _, err := rt.nonceCache.Use("agent://org/a", "n2", time.Minute); err == nil {
+		t.Fatal("AX_NONCE_DB cache must be closed")
 	}
 }
 
