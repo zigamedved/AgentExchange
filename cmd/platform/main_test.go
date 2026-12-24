@@ -3,11 +3,15 @@ package main
 import (
 	"bytes"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -271,6 +275,183 @@ func TestPreparePlatformAXDBPersists(t *testing.T) {
 	}
 }
 
+func TestPreparePlatformAXDBConcurrentWrites(t *testing.T) {
+	dbPath := filepath.Join(t.TempDir(), "ax.db")
+	p, rt, err := preparePlatform("", dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = rt.Close() })
+
+	mock := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"jsonrpc":"2.0","id":"1","result":{"id":"task-1","status":{"state":"completed"}}}`)
+	}))
+	t.Cleanup(mock.Close)
+	srv := httptest.NewServer(p.Handler())
+	t.Cleanup(srv.Close)
+
+	provider := postJSON(t, srv.URL+"/platform/v1/orgs", "", map[string]string{
+		"name": "Provider", "visibility": "public",
+	})
+	providerKey := provider["api_key"].(string)
+	target := postJSON(t, srv.URL+"/platform/v1/agents", providerKey, registry.RegisterRequest{
+		Name:        "target",
+		EndpointURL: mock.URL,
+		TTLSeconds:  3600,
+		AgentCard: protocol.AgentCard{
+			Name:      "target",
+			AXPricing: &protocol.Pricing{Model: "per-call", PerCallUSD: 1},
+		},
+	})
+	agentID := target["agent_id"].(string)
+
+	callBody, err := json.Marshal(map[string]any{
+		"jsonrpc": "2.0",
+		"id":      "1",
+		"method":  protocol.MethodSendMessage,
+		"params": map[string]any{
+			"message": map[string]any{
+				"role":  "user",
+				"parts": []any{map[string]any{"kind": "text", "text": "hi"}},
+			},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	const workers = 8
+	const perWorker = 20
+	var failed atomic.Int64
+	var locked atomic.Int64
+	var wg sync.WaitGroup
+	for i := 0; i < workers; i++ {
+		wg.Add(1)
+		go func(worker int) {
+			defer wg.Done()
+			for j := 0; j < perWorker; j++ {
+				org := postJSONQuiet(srv.URL+"/platform/v1/orgs", "", map[string]string{
+					"name": fmt.Sprintf("org-%d-%d", worker, j), "visibility": "public",
+				})
+				if org.err != "" || org.status != http.StatusCreated {
+					failed.Add(1)
+					if isLockedBody(org.body) {
+						locked.Add(1)
+					}
+					continue
+				}
+				key, _ := org.payload["api_key"].(string)
+				reg := postJSONQuiet(srv.URL+"/platform/v1/agents", key, registry.RegisterRequest{
+					Name:        fmt.Sprintf("agent-%d-%d", worker, j),
+					EndpointURL: "http://127.0.0.1:9",
+					TTLSeconds:  3600,
+					AgentCard:   protocol.AgentCard{Name: "worker-agent"},
+				})
+				if reg.err != "" || reg.status != http.StatusCreated {
+					failed.Add(1)
+					if isLockedBody(reg.body) {
+						locked.Add(1)
+					}
+				} else if id, _ := reg.payload["agent_id"].(string); id != "" {
+					hbStatus, hbBody := postRawQuiet(srv.URL+"/platform/v1/agents/"+id+"/heartbeat", key, nil)
+					if hbStatus != http.StatusNoContent {
+						failed.Add(1)
+						if isLockedBody(hbBody) {
+							locked.Add(1)
+						}
+					}
+				}
+				callStatus, callResp := postRawQuiet(srv.URL+"/platform/v1/route/"+agentID, "ax_companya_demo", callBody)
+				if callStatus != http.StatusOK {
+					failed.Add(1)
+					if isLockedBody(callResp) {
+						locked.Add(1)
+					}
+				}
+				hbStatus, hbBody := postRawQuiet(srv.URL+"/platform/v1/agents/"+agentID+"/heartbeat", providerKey, nil)
+				if hbStatus != http.StatusNoContent {
+					failed.Add(1)
+					if isLockedBody(hbBody) {
+						locked.Add(1)
+					}
+				}
+			}
+		}(i)
+	}
+	wg.Wait()
+	if locked.Load() != 0 {
+		t.Fatalf("%d requests failed with a locked database", locked.Load())
+	}
+	if failed.Load() != 0 {
+		t.Fatalf("%d concurrent requests failed", failed.Load())
+	}
+}
+
+func TestPreparePlatformRejectsSharedNonceAndDB(t *testing.T) {
+	dir := t.TempDir()
+	dbPath := filepath.Join(dir, "ax.db")
+	if err := os.WriteFile(dbPath, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	cases := []struct {
+		name  string
+		db    string
+		nonce string
+	}{
+		{name: "same string", db: dbPath, nonce: dbPath},
+		{name: "dot slash", db: dbPath, nonce: filepath.Join(dir, ".", "ax.db")},
+	}
+
+	cwd, err := os.Getwd()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chdir(dir); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chdir(cwd) })
+	cases = append(cases,
+		struct {
+			name  string
+			db    string
+			nonce string
+		}{name: "relative vs absolute", db: "ax.db", nonce: dbPath},
+		struct {
+			name  string
+			db    string
+			nonce string
+		}{name: "plain vs dot relative", db: "ax.db", nonce: "./ax.db"},
+	)
+
+	link := filepath.Join(dir, "nonces.db")
+	if err := os.Symlink(dbPath, link); err != nil {
+		t.Fatal(err)
+	}
+	cases = append(cases, struct {
+		name  string
+		db    string
+		nonce string
+	}{name: "symlink", db: dbPath, nonce: link})
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			p, rt, err := preparePlatform(tc.nonce, tc.db)
+			if err == nil {
+				_ = rt.Close()
+				t.Fatal("AX_DB and AX_NONCE_DB sharing a file must fail")
+			}
+			if p != nil || rt != nil {
+				t.Fatal("a shared path must not return a platform")
+			}
+			if !strings.Contains(err.Error(), "different files") {
+				t.Fatalf("err = %v", err)
+			}
+		})
+	}
+}
+
 func TestPreparePlatformAXDBOpenError(t *testing.T) {
 	t.Setenv("AX_DB", t.TempDir())
 	p, rt, err := preparePlatform("", os.Getenv("AX_DB"))
@@ -300,6 +481,56 @@ func TestPreparePlatformAXDBOpenError(t *testing.T) {
 	if p != nil || rt != nil {
 		t.Fatal("a failed AX_DB open must not return a platform")
 	}
+}
+
+type jsonResult struct {
+	status  int
+	body    string
+	payload map[string]any
+	err     string
+}
+
+func postJSONQuiet(url, apiKey string, body any) jsonResult {
+	raw, err := json.Marshal(body)
+	if err != nil {
+		return jsonResult{err: err.Error()}
+	}
+	status, respBody := postRawQuiet(url, apiKey, raw)
+	out := jsonResult{status: status, body: respBody}
+	if respBody == "" {
+		return out
+	}
+	var payload map[string]any
+	if err := json.Unmarshal([]byte(respBody), &payload); err != nil {
+		out.err = err.Error()
+		return out
+	}
+	out.payload = payload
+	return out
+}
+
+func postRawQuiet(url, apiKey string, body []byte) (int, string) {
+	req, err := http.NewRequest(http.MethodPost, url, bytes.NewReader(body))
+	if err != nil {
+		return 0, err.Error()
+	}
+	req.Header.Set("Content-Type", "application/json")
+	if apiKey != "" {
+		req.Header.Set("Authorization", "Bearer "+apiKey)
+	}
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		return 0, err.Error()
+	}
+	defer resp.Body.Close()
+	b, _ := io.ReadAll(resp.Body)
+	return resp.StatusCode, string(b)
+}
+
+func isLockedBody(body string) bool {
+	return strings.Contains(body, "database is locked") ||
+		strings.Contains(body, "SQLITE_BUSY") ||
+		strings.Contains(body, "SQLITE_LOCKED")
 }
 
 func assertDemoOrgsSeeded(t *testing.T, auth platform.Auth) {

@@ -1,17 +1,26 @@
 package main
 
 import (
+	"database/sql"
+	"errors"
 	"fmt"
 	"log/slog"
 	"net/http"
 	"os"
+	"path/filepath"
 	"strings"
+	"time"
 
 	"github.com/zigamedved/agent-exchange/pkg/platform"
 	"github.com/zigamedved/agent-exchange/pkg/registry"
+	"modernc.org/sqlite"
 )
 
-const defaultCredits = 1000
+const (
+	defaultCredits   = 1000
+	axDBBusyTimeout  = 5 * time.Second
+	axDBOpenRetryGap = 5 * time.Millisecond
+)
 
 func main() {
 	addr := os.Getenv("AX_PLATFORM_ADDR")
@@ -32,9 +41,8 @@ func main() {
 	slog.SetDefault(slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: logLevel})))
 
 	// AX_DB and AX_NONCE_DB are optional and independent. Unset AX_DB keeps
-	// in-memory auth and registry. When AX_DB is set, both stores open that
-	// file. AX_NONCE_DB should stay a separate file: nonce, auth, and
-	// registry stores do not share a busy timeout.
+	// in-memory auth and registry. When AX_DB is set, both stores share that
+	// file on one connection. AX_NONCE_DB must stay a separate file.
 	noncePath := os.Getenv("AX_NONCE_DB")
 	dbPath := os.Getenv("AX_DB")
 	p, rt, err := preparePlatform(noncePath, dbPath)
@@ -82,6 +90,7 @@ type platformRuntime struct {
 	nonceCache *platform.SQLiteNonceCache
 	store      *registry.SQLiteStore
 	auth       *platform.SQLiteAuth
+	db         *sql.DB
 	closed     bool
 }
 
@@ -106,19 +115,27 @@ func (rt *platformRuntime) Close() error {
 			first = err
 		}
 	}
+	if rt.db != nil {
+		if err := rt.db.Close(); err != nil && first == nil {
+			first = err
+		}
+	}
 	return first
 }
 
 // preparePlatform builds the demo platform. An empty noncePath keeps the
 // in-memory nonce cache. Any other nonce path opens SQLiteNonceCache on that
-// file and installs it with WithNonceCache. The nonce path should not be an
-// auth or registry database: those stores do not set a busy timeout.
+// file and installs it with WithNonceCache. The nonce path must not be the
+// auth or registry database.
 //
 // An empty dbPath keeps in-memory auth and registry. Any other dbPath opens
-// SQLiteStore and SQLiteAuth on that file and installs them with WithStore
-// and WithAuth. A set dbPath that cannot be opened is an error; the server
-// does not fall back to memory.
+// one SQLite connection and installs SQLiteStore and SQLiteAuth on it with
+// WithStore and WithAuth. A set dbPath that cannot be opened is an error; the
+// server does not fall back to memory.
 func preparePlatform(noncePath, dbPath string) (*platform.Platform, *platformRuntime, error) {
+	if err := rejectSharedDBPaths(noncePath, dbPath); err != nil {
+		return nil, nil, err
+	}
 	opts := []platform.Option{
 		platform.WithRegistration(platform.RegistrationOpen),
 		platform.WithDefaultCredits(defaultCredits),
@@ -133,11 +150,12 @@ func preparePlatform(noncePath, dbPath string) (*platform.Platform, *platformRun
 		opts = append(opts, platform.WithNonceCache(cache))
 	}
 	if dbPath != "" {
-		store, auth, err := openPersistentStores(dbPath)
+		db, store, auth, err := openPersistentStores(dbPath)
 		if err != nil {
 			_ = rt.Close()
 			return nil, nil, err
 		}
+		rt.db = db
 		rt.store = store
 		rt.auth = auth
 		opts = append(opts, platform.WithStore(store), platform.WithAuth(auth))
@@ -147,28 +165,155 @@ func preparePlatform(noncePath, dbPath string) (*platform.Platform, *platformRun
 	return p, rt, nil
 }
 
-func openPersistentStores(dbPath string) (*registry.SQLiteStore, *platform.SQLiteAuth, error) {
+func openPersistentStores(dbPath string) (*sql.DB, *registry.SQLiteStore, *platform.SQLiteAuth, error) {
+	db, err := openAXDB(dbPath)
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	store, err := registry.NewSQLiteStoreFromDB(db)
+	if err != nil {
+		_ = db.Close()
+		return nil, nil, nil, err
+	}
+	auth, err := platform.NewSQLiteAuthFromDB(db, defaultCredits)
+	if err != nil {
+		_ = store.Close()
+		_ = db.Close()
+		return nil, nil, nil, err
+	}
+	return db, store, auth, nil
+}
+
+func openAXDB(dbPath string) (*sql.DB, error) {
 	if strings.TrimSpace(dbPath) == "" {
-		return nil, nil, fmt.Errorf("database path is blank")
+		return nil, fmt.Errorf("database path is blank")
+	}
+	if strings.Contains(dbPath, "?") {
+		return nil, fmt.Errorf("database path must not contain a query")
 	}
 	if info, err := os.Stat(dbPath); err != nil {
 		if !os.IsNotExist(err) {
-			return nil, nil, err
+			return nil, err
 		}
 	} else if info.IsDir() {
-		return nil, nil, fmt.Errorf("%s is a directory", dbPath)
+		return nil, fmt.Errorf("%s is a directory", dbPath)
 	}
 
-	store, err := registry.NewSQLiteStore(dbPath)
-	if err != nil {
-		return nil, nil, err
+	deadline := time.Now().Add(axDBBusyTimeout)
+	var last error
+	for {
+		db, err := openAXDBOnce(dbPath)
+		if err == nil {
+			return db, nil
+		}
+		last = err
+		if !time.Now().Before(deadline) || !sqliteLocked(err) {
+			return nil, last
+		}
+		time.Sleep(axDBOpenRetryGap)
 	}
-	auth, err := platform.NewSQLiteAuth(dbPath, defaultCredits)
+}
+
+func openAXDBOnce(dbPath string) (*sql.DB, error) {
+	db, err := sql.Open("sqlite", axDBDSN(dbPath))
 	if err != nil {
-		_ = store.Close()
-		return nil, nil, err
+		return nil, fmt.Errorf("open sqlite: %w", err)
 	}
-	return store, auth, nil
+	// One connection serializes auth and registry writes in this process.
+	// busy_timeout makes a second process wait instead of failing SQLITE_BUSY.
+	db.SetMaxOpenConns(1)
+	db.SetMaxIdleConns(1)
+	if err := migrateAXDB(db); err != nil {
+		_ = db.Close()
+		return nil, err
+	}
+	return db, nil
+}
+
+func axDBDSN(path string) string {
+	ms := axDBBusyTimeout / time.Millisecond
+	return fmt.Sprintf("%s?_busy_timeout=%d&_journal_mode=WAL&_txlock=immediate", path, ms)
+}
+
+func migrateAXDB(db *sql.DB) error {
+	if _, err := db.Exec(fmt.Sprintf(`PRAGMA busy_timeout=%d`, axDBBusyTimeout/time.Millisecond)); err != nil {
+		return err
+	}
+	var mode string
+	if err := db.QueryRow(`PRAGMA journal_mode=WAL`).Scan(&mode); err != nil {
+		return fmt.Errorf("set WAL mode: %w", err)
+	}
+	if !strings.EqualFold(mode, "wal") {
+		return fmt.Errorf("set WAL mode: journal_mode is %s", mode)
+	}
+	return nil
+}
+
+func sqliteLocked(err error) bool {
+	if err == nil {
+		return false
+	}
+	var se *sqlite.Error
+	if errors.As(err, &se) {
+		switch se.Code() & 0xff {
+		case 5, 6: // SQLITE_BUSY, SQLITE_LOCKED
+			return true
+		}
+	}
+	msg := err.Error()
+	return strings.Contains(msg, "database is locked") ||
+		strings.Contains(msg, "SQLITE_BUSY") ||
+		strings.Contains(msg, "SQLITE_LOCKED") ||
+		strings.Contains(msg, "journal_mode is")
+}
+
+func rejectSharedDBPaths(noncePath, dbPath string) error {
+	if strings.TrimSpace(noncePath) == "" || strings.TrimSpace(dbPath) == "" {
+		return nil
+	}
+	same, err := sameDBFile(noncePath, dbPath)
+	if err != nil {
+		return err
+	}
+	if same {
+		return fmt.Errorf("AX_DB and AX_NONCE_DB must be different files")
+	}
+	return nil
+}
+
+func sameDBFile(a, b string) (bool, error) {
+	ca, err := canonicalDBPath(a)
+	if err != nil {
+		return false, err
+	}
+	cb, err := canonicalDBPath(b)
+	if err != nil {
+		return false, err
+	}
+	if ca == cb {
+		return true, nil
+	}
+	infoA, errA := os.Stat(a)
+	infoB, errB := os.Stat(b)
+	if errA == nil && errB == nil {
+		return os.SameFile(infoA, infoB), nil
+	}
+	return false, nil
+}
+
+func canonicalDBPath(path string) (string, error) {
+	abs, err := filepath.Abs(path)
+	if err != nil {
+		return "", err
+	}
+	if resolved, err := filepath.EvalSymlinks(abs); err == nil {
+		return resolved, nil
+	}
+	dir, base := filepath.Split(abs)
+	if resolvedDir, err := filepath.EvalSymlinks(dir); err == nil {
+		return filepath.Join(resolvedDir, base), nil
+	}
+	return filepath.Clean(abs), nil
 }
 
 type demoOrg struct {
