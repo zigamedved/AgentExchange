@@ -347,74 +347,102 @@ func sameDBFile(a, b string) (bool, error) {
 	return false, nil
 }
 
-const maxDBPathSymlinks = 255
+const maxDBPathSymlinks = 40
 
 func canonicalDBPath(path string) (string, error) {
-	abs, err := filepath.Abs(path)
-	if err != nil {
-		return "", err
+	var current string
+	var parts []string
+	if filepath.IsAbs(path) {
+		vol := filepath.VolumeName(path)
+		current = vol + string(os.PathSeparator)
+		parts = splitDBPath(strings.TrimPrefix(path[len(vol):], string(os.PathSeparator)))
+	} else {
+		cwd, err := os.Getwd()
+		if err != nil {
+			return "", err
+		}
+		resolved, err := filepath.EvalSymlinks(cwd)
+		if err != nil {
+			resolved = cwd
+		}
+		current = resolved
+		parts = splitDBPath(path)
 	}
-	return resolveDBPath(filepath.Clean(abs), 0)
+	return resolveDBComponents(current, parts, 0)
 }
 
-// resolveDBPath canonicalizes path even when the final file does not exist.
-// Dangling symlinks are followed with Readlink so a missing target still
-// compares equal to that target path.
-func resolveDBPath(path string, depth int) (string, error) {
-	if depth > maxDBPathSymlinks {
-		return "", fmt.Errorf("too many symlinks resolving %s", path)
+func splitDBPath(path string) []string {
+	if path == "" {
+		return nil
 	}
-	path = filepath.Clean(path)
-	vol := filepath.VolumeName(path)
-	rest := strings.TrimPrefix(path[len(vol):], string(os.PathSeparator))
-	current := vol
-	if strings.HasPrefix(path[len(vol):], string(os.PathSeparator)) {
-		current += string(os.PathSeparator)
-	}
-	if rest == "" {
-		if resolved, err := filepath.EvalSymlinks(current); err == nil {
-			return resolved, nil
-		}
-		return current, nil
-	}
+	return strings.Split(path, string(os.PathSeparator))
+}
 
-	parts := strings.Split(rest, string(os.PathSeparator))
-	for i, part := range parts {
-		if part == "" || part == "." {
+func joinDBPath(dir, name string) string {
+	if dir == string(os.PathSeparator) {
+		return dir + name
+	}
+	if strings.HasSuffix(dir, string(os.PathSeparator)) {
+		return dir + name
+	}
+	return dir + string(os.PathSeparator) + name
+}
+
+func parentDBPath(path string) string {
+	if path == string(os.PathSeparator) || path == "" {
+		return string(os.PathSeparator)
+	}
+	path = strings.TrimSuffix(path, string(os.PathSeparator))
+	i := strings.LastIndex(path, string(os.PathSeparator))
+	if i <= 0 {
+		return string(os.PathSeparator)
+	}
+	return path[:i]
+}
+
+// resolveDBComponents walks path components without collapsing ".." across
+// symlinks. A missing component is kept so a later ".." still pops it.
+func resolveDBComponents(current string, parts []string, depth int) (string, error) {
+	for len(parts) > 0 {
+		part := parts[0]
+		parts = parts[1:]
+		switch part {
+		case "", ".":
+			continue
+		case "..":
+			current = parentDBPath(current)
 			continue
 		}
-		next := filepath.Join(current, part)
+		next := joinDBPath(current, part)
 		info, err := os.Lstat(next)
 		if err != nil {
 			if os.IsNotExist(err) {
-				return filepath.Join(append([]string{current}, parts[i:]...)...), nil
+				current = next
+				continue
 			}
 			return "", err
 		}
-		if info.Mode()&os.ModeSymlink != 0 {
-			target, err := os.Readlink(next)
-			if err != nil {
-				return "", err
-			}
-			if !filepath.IsAbs(target) {
-				target = filepath.Join(current, target)
-			}
-			resolved, err := resolveDBPath(target, depth+1)
-			if err != nil {
-				return "", err
-			}
-			remain := parts[i+1:]
-			if len(remain) == 0 {
-				return resolved, nil
-			}
-			return resolveDBPath(filepath.Join(append([]string{resolved}, remain...)...), depth+1)
+		if info.Mode()&os.ModeSymlink == 0 {
+			current = next
+			continue
 		}
-		current = next
+		depth++
+		if depth > maxDBPathSymlinks {
+			return "", fmt.Errorf("too many symlinks resolving %s", next)
+		}
+		target, err := os.Readlink(next)
+		if err != nil {
+			return "", err
+		}
+		if filepath.IsAbs(target) {
+			vol := filepath.VolumeName(target)
+			current = vol + string(os.PathSeparator)
+			parts = append(splitDBPath(strings.TrimPrefix(target[len(vol):], string(os.PathSeparator))), parts...)
+			continue
+		}
+		parts = append(splitDBPath(target), parts...)
 	}
-	if resolved, err := filepath.EvalSymlinks(current); err == nil {
-		return resolved, nil
-	}
-	return filepath.Clean(current), nil
+	return current, nil
 }
 
 type demoOrg struct {

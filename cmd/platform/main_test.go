@@ -512,6 +512,42 @@ func TestPreparePlatformRejectsSharedNonceAndDB(t *testing.T) {
 		}{name: "dangling chain real db / link nonce", db: chainReal, nonce: chainLink},
 	)
 
+	dotDir := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(dotDir, "a", "b"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink("a/b", filepath.Join(dotDir, "sym")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink("sym/../c.db", filepath.Join(dotDir, "link.db")); err != nil {
+		t.Fatal(err)
+	}
+	realAfterDot := filepath.Join(dotDir, "a", "c.db")
+	linkAfterDot := filepath.Join(dotDir, "link.db")
+	directAfterDot := dotDir + string(os.PathSeparator) + "sym" + string(os.PathSeparator) + ".." + string(os.PathSeparator) + "c.db"
+	cases = append(cases,
+		struct {
+			name  string
+			db    string
+			nonce string
+		}{name: "dotdot after symlink db / real nonce", db: linkAfterDot, nonce: realAfterDot},
+		struct {
+			name  string
+			db    string
+			nonce string
+		}{name: "dotdot after symlink real db / link nonce", db: realAfterDot, nonce: linkAfterDot},
+		struct {
+			name  string
+			db    string
+			nonce string
+		}{name: "direct dotdot path db / real nonce", db: directAfterDot, nonce: realAfterDot},
+		struct {
+			name  string
+			db    string
+			nonce string
+		}{name: "direct dotdot path real db / path nonce", db: realAfterDot, nonce: directAfterDot},
+	)
+
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			p, rt, err := preparePlatform(tc.nonce, tc.db)
