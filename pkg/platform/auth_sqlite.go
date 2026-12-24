@@ -16,6 +16,8 @@ type SQLiteAuth struct {
 	db             *sql.DB
 	mu             sync.RWMutex
 	defaultCredits float64
+	ownDB          bool // true when this store opened the DB and must close it
+	closed         bool
 }
 
 // NewSQLiteAuth opens (or creates) a SQLite database for org/auth storage.
@@ -29,11 +31,27 @@ func NewSQLiteAuth(path string, defaultCredits float64) (*SQLiteAuth, error) {
 		db.Close()
 		return nil, err
 	}
-	if err := migrateAuth(db); err != nil {
+	auth, err := newSQLiteAuth(db, defaultCredits, true)
+	if err != nil {
 		db.Close()
+		return nil, err
+	}
+	return auth, nil
+}
+
+// NewSQLiteAuthFromDB creates an auth store that shares an existing *sql.DB.
+// The caller retains ownership of the DB — Close() on this store is a no-op
+// for the connection. Use this with SQLiteStore on the same handle so auth
+// and registry writes share one connection.
+func NewSQLiteAuthFromDB(db *sql.DB, defaultCredits float64) (*SQLiteAuth, error) {
+	return newSQLiteAuth(db, defaultCredits, false)
+}
+
+func newSQLiteAuth(db *sql.DB, defaultCredits float64, ownDB bool) (*SQLiteAuth, error) {
+	if err := migrateAuth(db); err != nil {
 		return nil, fmt.Errorf("migrate auth: %w", err)
 	}
-	return &SQLiteAuth{db: db, defaultCredits: defaultCredits}, nil
+	return &SQLiteAuth{db: db, defaultCredits: defaultCredits, ownDB: ownDB}, nil
 }
 
 func migrateAuth(db *sql.DB) error {
@@ -72,6 +90,9 @@ func (a *SQLiteAuth) Authenticate(apiKey string) *Org {
 }
 
 func (a *SQLiteAuth) Register(name string, visibility OrgVisibility) (*Org, error) {
+	if a.isClosed() {
+		return nil, fmt.Errorf("sqlite auth is closed")
+	}
 	if name == "" {
 		return nil, fmt.Errorf("name is required")
 	}
@@ -162,9 +183,25 @@ func (a *SQLiteAuth) DB() *sql.DB {
 	return a.db
 }
 
-// Close closes the database connection.
+// Close marks the store closed. It closes the database connection only if
+// this store owns it. Stores created via NewSQLiteAuthFromDB do not own the DB.
 func (a *SQLiteAuth) Close() error {
-	return a.db.Close()
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if a.closed {
+		return nil
+	}
+	a.closed = true
+	if a.ownDB {
+		return a.db.Close()
+	}
+	return nil
+}
+
+func (a *SQLiteAuth) isClosed() bool {
+	a.mu.RLock()
+	defer a.mu.RUnlock()
+	return a.closed
 }
 
 func (a *SQLiteAuth) scanOrg(query string, args ...any) *Org {

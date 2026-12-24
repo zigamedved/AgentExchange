@@ -14,9 +14,11 @@ import (
 
 // SQLiteStore is a persistent registry backed by SQLite.
 type SQLiteStore struct {
-	db   *sql.DB
-	mu   sync.RWMutex
-	done chan struct{}
+	db     *sql.DB
+	mu     sync.RWMutex
+	done   chan struct{}
+	ownDB  bool // true when this store opened the DB and must close it
+	closed bool
 }
 
 // NewSQLiteStore opens (or creates) a SQLite database at the given path.
@@ -33,12 +35,27 @@ func NewSQLiteStore(path string) (*SQLiteStore, error) {
 		return nil, fmt.Errorf("set WAL mode: %w", err)
 	}
 
-	if err := migrate(db); err != nil {
+	s, err := newSQLiteStore(db, true)
+	if err != nil {
 		db.Close()
+		return nil, err
+	}
+	return s, nil
+}
+
+// NewSQLiteStoreFromDB creates a registry that shares an existing *sql.DB.
+// The caller retains ownership of the DB — Close() stops the reaper and does
+// not close the connection. Use this with SQLiteAuth on the same handle so
+// auth and registry writes share one connection.
+func NewSQLiteStoreFromDB(db *sql.DB) (*SQLiteStore, error) {
+	return newSQLiteStore(db, false)
+}
+
+func newSQLiteStore(db *sql.DB, ownDB bool) (*SQLiteStore, error) {
+	if err := migrate(db); err != nil {
 		return nil, fmt.Errorf("migrate: %w", err)
 	}
-
-	s := &SQLiteStore{db: db, done: make(chan struct{})}
+	s := &SQLiteStore{db: db, done: make(chan struct{}), ownDB: ownDB}
 	go s.reap()
 	return s, nil
 }
@@ -63,6 +80,9 @@ func migrate(db *sql.DB) error {
 }
 
 func (s *SQLiteStore) Register(req RegisterRequest) (string, error) {
+	if s.isClosed() {
+		return "", fmt.Errorf("sqlite store is closed")
+	}
 	if req.Name == "" {
 		return "", fmt.Errorf("name is required")
 	}
@@ -221,8 +241,25 @@ func (s *SQLiteStore) All() []*Entry {
 }
 
 func (s *SQLiteStore) Close() error {
+	s.mu.Lock()
+	if s.closed {
+		s.mu.Unlock()
+		return nil
+	}
+	s.closed = true
 	close(s.done)
-	return s.db.Close()
+	ownDB := s.ownDB
+	s.mu.Unlock()
+	if ownDB {
+		return s.db.Close()
+	}
+	return nil
+}
+
+func (s *SQLiteStore) isClosed() bool {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.closed
 }
 
 // reap removes expired entries every 30 seconds.

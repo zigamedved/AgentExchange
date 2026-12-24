@@ -78,6 +78,9 @@ AgentExchange implements the A2A v1.0.0 protocol and extends it:
 # Terminal 1: start the exchange
 make serve
 
+# Optional: keep orgs, API keys, credits, and the registry across restarts
+# AX_DB=./data/ax.db go run ./cmd/platform
+
 # Terminal 2: start the code analyzer agent
 make analyzer
 
@@ -262,7 +265,11 @@ p := platform.New(
 
 `SQLiteNonceCache` writes each accepted `(from, nonce)` pair to a `used_nonces` table. A later process that opens the same file still treats that pair as used until it expires. That is the guarantee: it survives a process restart. It is shared only by processes that open that same database file. A different file, or a process left on the in-memory cache, has its own set of pairs and will accept a captured call again. The SQLite cache does not apply `DefaultNonceCacheLimit`. Rows stay until they expire, and an expired pair can be accepted again. If the database returns an error, the call is rejected and is not billed. The cache creates `used_nonces` when it is missing and does not modify other tables. Give it its own file. The auth and registry stores do not wait when the database is locked, so a nonce write on their file can make their writes fail. A separate file avoids that.
 
-`cmd/platform` opens this cache when `AX_NONCE_DB` is set to a file path. When that variable is unset, the demo server keeps the in-memory cache. See [SPEC.md](SPEC.md) §4.3.
+`cmd/platform` opens this cache when `AX_NONCE_DB` is set to a file path. When that variable is unset, the demo server keeps the in-memory cache. Keep the nonce database on its own file. The nonce, auth, and registry stores do not share a busy timeout, so a nonce write on the auth or registry file can make those writes fail. See [SPEC.md](SPEC.md) §4.3.
+
+### Reference server storage
+
+`cmd/platform` stays in-memory unless `AX_DB` is set. Unset or empty, auth and the registry live in process memory, and the demo organizations are seeded on every start. Set `AX_DB` to a file path and the server opens SQLite auth and registry stores on that file, sharing one connection so concurrent writes wait instead of failing with a locked database. Organizations, API keys, credits, and registered agents then survive a restart. Demo organizations are seeded only when they are missing, so a restart keeps spent credit balances and existing API keys. Registered agents still expire after the registry TTL (default 300 seconds) unless they keep sending heartbeats. If `AX_DB` is set but cannot be opened, the server logs the error and exits. `AX_NONCE_DB` stays independent and must remain a separate file; the server refuses to start when both variables resolve to the same path.
 
 ### Interfaces
 
