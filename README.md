@@ -269,7 +269,7 @@ p := platform.New(
 
 ### Reference server storage
 
-`cmd/platform` stays in-memory unless `AX_DB` is set. Unset or empty, auth and the registry live in process memory, and the demo organizations are seeded on every start. Set `AX_DB` to a file path and the server opens SQLite auth and registry stores on that file, sharing one connection so concurrent writes wait instead of failing with a locked database. Organizations, API keys, credits, and registered agents then survive a restart. Demo organizations are seeded only when they are missing, so a restart keeps spent credit balances and existing API keys. If `AX_DB` is set but cannot be opened, the server logs the error and exits. `AX_NONCE_DB` stays independent and must remain a separate file; the server refuses to start when both variables resolve to the same path.
+`cmd/platform` stays in-memory unless `AX_DB` is set. Unset or empty, auth and the registry live in process memory, and the demo organizations are seeded on every start. Set `AX_DB` to a file path and the server opens SQLite auth and registry stores on that file, sharing one connection so concurrent writes wait instead of failing with a locked database. Organizations, API keys, credits, and registered agents then survive a restart. Demo organizations are seeded only when they are missing, so a restart keeps spent credit balances and existing API keys. Registered agents still expire after the registry TTL (default 300 seconds) unless they keep sending heartbeats. If `AX_DB` is set but cannot be opened, the server logs the error and exits. `AX_NONCE_DB` stays independent and must remain a separate file; the server refuses to start when both variables resolve to the same path.
 
 ### Interfaces
 

@@ -435,6 +435,13 @@ func TestPreparePlatformRejectsSharedNonceAndDB(t *testing.T) {
 		nonce string
 	}{name: "symlink", db: dbPath, nonce: link})
 
+	missingDir := t.TempDir()
+	cases = append(cases, struct {
+		name  string
+		db    string
+		nonce string
+	}{name: "missing file parent plus basename", db: filepath.Join(missingDir, "fresh.db"), nonce: filepath.Join(missingDir, ".", "fresh.db")})
+
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			p, rt, err := preparePlatform(tc.nonce, tc.db)
@@ -449,6 +456,110 @@ func TestPreparePlatformRejectsSharedNonceAndDB(t *testing.T) {
 				t.Fatalf("err = %v", err)
 			}
 		})
+	}
+}
+
+func TestPreparePlatformAXDBConcurrentColdStart(t *testing.T) {
+	dbPath := filepath.Join(t.TempDir(), "ax.db")
+	const n = 8
+	var wg sync.WaitGroup
+	errs := make(chan error, n)
+	runtimes := make([]*platformRuntime, n)
+	platforms := make([]*platform.Platform, n)
+	for i := 0; i < n; i++ {
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			p, rt, err := preparePlatform("", dbPath)
+			if err != nil {
+				errs <- err
+				return
+			}
+			platforms[i] = p
+			runtimes[i] = rt
+		}(i)
+	}
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		t.Errorf("cold start: %v", err)
+	}
+	t.Cleanup(func() {
+		for _, rt := range runtimes {
+			_ = rt.Close()
+		}
+	})
+	for i, p := range platforms {
+		if p == nil {
+			t.Fatalf("platform %d is nil", i)
+		}
+		assertDemoOrgsSeeded(t, p.Auth())
+	}
+}
+
+func TestPreparePlatformAXDBNewFileModeAndQueryPath(t *testing.T) {
+	dir := t.TempDir()
+	dbPath := filepath.Join(dir, "ax.db")
+	p, rt, err := preparePlatform("", dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = rt.Close() })
+	if p == nil {
+		t.Fatal("platform is nil")
+	}
+	for _, name := range []string{dbPath, dbPath + "-wal", dbPath + "-shm"} {
+		info, err := os.Stat(name)
+		if err != nil {
+			if os.IsNotExist(err) && name != dbPath {
+				continue
+			}
+			t.Fatal(err)
+		}
+		if info.Mode().Perm() != 0o600 {
+			t.Fatalf("%s mode = %o, want 0600", name, info.Mode().Perm())
+		}
+	}
+
+	queryPath := filepath.Join(dir, "q.db") + "?mode=memory"
+	p, rt, err = preparePlatform("", queryPath)
+	if err == nil {
+		_ = rt.Close()
+		t.Fatal("a path containing ? must fail")
+	}
+	if p != nil || rt != nil {
+		t.Fatal("a query path must not return a platform")
+	}
+}
+
+func TestPreparePlatformAXDBCloseClosesStores(t *testing.T) {
+	dbPath := filepath.Join(t.TempDir(), "ax.db")
+	_, rt, err := preparePlatform("", dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := rt.auth.Register("Before Close", platform.OrgPublic); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := rt.store.Register(registry.RegisterRequest{
+		Name:         "before-close",
+		Organization: "org-a",
+		EndpointURL:  "http://127.0.0.1:9",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := rt.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := rt.auth.Register("After Close", platform.OrgPublic); err == nil || !strings.Contains(err.Error(), "sqlite auth is closed") {
+		t.Fatalf("auth close: %v", err)
+	}
+	if _, err := rt.store.Register(registry.RegisterRequest{
+		Name:         "after-close",
+		Organization: "org-a",
+		EndpointURL:  "http://127.0.0.1:9",
+	}); err == nil || !strings.Contains(err.Error(), "sqlite store is closed") {
+		t.Fatalf("store close: %v", err)
 	}
 }
 
@@ -477,6 +588,16 @@ func TestPreparePlatformAXDBOpenError(t *testing.T) {
 	if err == nil {
 		_ = rt.Close()
 		t.Fatal("a blank path must fail")
+	}
+	if p != nil || rt != nil {
+		t.Fatal("a failed AX_DB open must not return a platform")
+	}
+
+	query := filepath.Join(t.TempDir(), "ax.db") + "?_journal_mode=DELETE"
+	p, rt, err = preparePlatform("", query)
+	if err == nil {
+		_ = rt.Close()
+		t.Fatal("a path containing ? must fail")
 	}
 	if p != nil || rt != nil {
 		t.Fatal("a failed AX_DB open must not return a platform")

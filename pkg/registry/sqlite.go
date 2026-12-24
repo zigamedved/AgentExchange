@@ -14,10 +14,11 @@ import (
 
 // SQLiteStore is a persistent registry backed by SQLite.
 type SQLiteStore struct {
-	db    *sql.DB
-	mu    sync.RWMutex
-	done  chan struct{}
-	ownDB bool // true when this store opened the DB and must close it
+	db     *sql.DB
+	mu     sync.RWMutex
+	done   chan struct{}
+	ownDB  bool // true when this store opened the DB and must close it
+	closed bool
 }
 
 // NewSQLiteStore opens (or creates) a SQLite database at the given path.
@@ -79,6 +80,9 @@ func migrate(db *sql.DB) error {
 }
 
 func (s *SQLiteStore) Register(req RegisterRequest) (string, error) {
+	if s.isClosed() {
+		return "", fmt.Errorf("sqlite store is closed")
+	}
 	if req.Name == "" {
 		return "", fmt.Errorf("name is required")
 	}
@@ -237,11 +241,25 @@ func (s *SQLiteStore) All() []*Entry {
 }
 
 func (s *SQLiteStore) Close() error {
+	s.mu.Lock()
+	if s.closed {
+		s.mu.Unlock()
+		return nil
+	}
+	s.closed = true
 	close(s.done)
-	if s.ownDB {
+	ownDB := s.ownDB
+	s.mu.Unlock()
+	if ownDB {
 		return s.db.Close()
 	}
 	return nil
+}
+
+func (s *SQLiteStore) isClosed() bool {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.closed
 }
 
 // reap removes expired entries every 30 seconds.

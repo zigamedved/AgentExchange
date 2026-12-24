@@ -17,6 +17,7 @@ type SQLiteAuth struct {
 	mu             sync.RWMutex
 	defaultCredits float64
 	ownDB          bool // true when this store opened the DB and must close it
+	closed         bool
 }
 
 // NewSQLiteAuth opens (or creates) a SQLite database for org/auth storage.
@@ -89,6 +90,9 @@ func (a *SQLiteAuth) Authenticate(apiKey string) *Org {
 }
 
 func (a *SQLiteAuth) Register(name string, visibility OrgVisibility) (*Org, error) {
+	if a.isClosed() {
+		return nil, fmt.Errorf("sqlite auth is closed")
+	}
 	if name == "" {
 		return nil, fmt.Errorf("name is required")
 	}
@@ -179,13 +183,25 @@ func (a *SQLiteAuth) DB() *sql.DB {
 	return a.db
 }
 
-// Close closes the database connection only if this store owns it.
-// Stores created via NewSQLiteAuthFromDB do not own the DB.
+// Close marks the store closed. It closes the database connection only if
+// this store owns it. Stores created via NewSQLiteAuthFromDB do not own the DB.
 func (a *SQLiteAuth) Close() error {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if a.closed {
+		return nil
+	}
+	a.closed = true
 	if a.ownDB {
 		return a.db.Close()
 	}
 	return nil
+}
+
+func (a *SQLiteAuth) isClosed() bool {
+	a.mu.RLock()
+	defer a.mu.RUnlock()
+	return a.closed
 }
 
 func (a *SQLiteAuth) scanOrg(query string, args ...any) *Org {

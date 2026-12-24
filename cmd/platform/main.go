@@ -161,11 +161,30 @@ func preparePlatform(noncePath, dbPath string) (*platform.Platform, *platformRun
 		opts = append(opts, platform.WithStore(store), platform.WithAuth(auth))
 	}
 	p := platform.New(opts...)
-	seedDemoOrgs(p.Auth())
+	if err := seedDemoOrgs(p.Auth()); err != nil {
+		_ = rt.Close()
+		return nil, nil, err
+	}
 	return p, rt, nil
 }
 
 func openPersistentStores(dbPath string) (*sql.DB, *registry.SQLiteStore, *platform.SQLiteAuth, error) {
+	deadline := time.Now().Add(axDBBusyTimeout)
+	var last error
+	for {
+		db, store, auth, err := openPersistentStoresOnce(dbPath)
+		if err == nil {
+			return db, store, auth, nil
+		}
+		last = err
+		if !time.Now().Before(deadline) || !sqliteLocked(err) {
+			return nil, nil, nil, last
+		}
+		time.Sleep(axDBOpenRetryGap)
+	}
+}
+
+func openPersistentStoresOnce(dbPath string) (*sql.DB, *registry.SQLiteStore, *platform.SQLiteAuth, error) {
 	db, err := openAXDB(dbPath)
 	if err != nil {
 		return nil, nil, nil, err
@@ -191,10 +210,12 @@ func openAXDB(dbPath string) (*sql.DB, error) {
 	if strings.Contains(dbPath, "?") {
 		return nil, fmt.Errorf("database path must not contain a query")
 	}
+	created := false
 	if info, err := os.Stat(dbPath); err != nil {
 		if !os.IsNotExist(err) {
 			return nil, err
 		}
+		created = true
 	} else if info.IsDir() {
 		return nil, fmt.Errorf("%s is a directory", dbPath)
 	}
@@ -204,6 +225,12 @@ func openAXDB(dbPath string) (*sql.DB, error) {
 	for {
 		db, err := openAXDBOnce(dbPath)
 		if err == nil {
+			if created {
+				if err := chmodAXDBFiles(dbPath); err != nil {
+					_ = db.Close()
+					return nil, err
+				}
+			}
 			return db, nil
 		}
 		last = err
@@ -228,6 +255,25 @@ func openAXDBOnce(dbPath string) (*sql.DB, error) {
 		return nil, err
 	}
 	return db, nil
+}
+
+func chmodAXDBFiles(path string) error {
+	for _, name := range []string{path, path + "-wal", path + "-shm"} {
+		info, err := os.Stat(name)
+		if err != nil {
+			if os.IsNotExist(err) {
+				continue
+			}
+			return fmt.Errorf("database permissions: %w", err)
+		}
+		if !info.Mode().IsRegular() {
+			continue
+		}
+		if err := os.Chmod(name, 0o600); err != nil {
+			return fmt.Errorf("database permissions: %w", err)
+		}
+	}
+	return nil
 }
 
 func axDBDSN(path string) string {
@@ -306,6 +352,7 @@ func canonicalDBPath(path string) (string, error) {
 	if err != nil {
 		return "", err
 	}
+	abs = filepath.Clean(abs)
 	if resolved, err := filepath.EvalSymlinks(abs); err == nil {
 		return resolved, nil
 	}
@@ -313,7 +360,7 @@ func canonicalDBPath(path string) (string, error) {
 	if resolvedDir, err := filepath.EvalSymlinks(dir); err == nil {
 		return filepath.Join(resolvedDir, base), nil
 	}
-	return filepath.Clean(abs), nil
+	return abs, nil
 }
 
 type demoOrg struct {
@@ -333,18 +380,31 @@ var demoOrgs = []demoOrg{
 // seedDemoOrgs inserts the demo organizations. MemoryAuth is seeded on every
 // start, matching the previous in-memory behavior. SQLiteAuth inserts a demo
 // org only when that id is missing, so a restart keeps spent credits and any
-// existing API key. SQLiteAuth.Seed itself is left unchanged.
-func seedDemoOrgs(auth platform.Auth) {
+// existing API key. SQLiteAuth.Seed itself is left unchanged. A locked
+// database is retried so concurrent cold starts can finish seeding.
+func seedDemoOrgs(auth platform.Auth) error {
 	switch a := auth.(type) {
 	case *platform.MemoryAuth:
 		for _, org := range demoOrgs {
 			a.Seed(org.id, org.name, org.key, org.vis, org.credits)
 		}
 	case *platform.SQLiteAuth:
+		deadline := time.Now().Add(axDBBusyTimeout)
 		for _, org := range demoOrgs {
-			if a.GetByID(org.id) == nil {
+			for {
+				if a.GetByID(org.id) != nil {
+					break
+				}
 				a.Seed(org.id, org.name, org.key, org.vis, org.credits)
+				if a.GetByID(org.id) != nil {
+					break
+				}
+				if !time.Now().Before(deadline) {
+					return fmt.Errorf("seed demo org %s: database is locked", org.id)
+				}
+				time.Sleep(axDBOpenRetryGap)
 			}
 		}
 	}
+	return nil
 }
